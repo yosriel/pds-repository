@@ -13,6 +13,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copia el código fuente de la aplicación
 COPY . .
 
+
 # Expone el puerto interno en el que escuchará el servidor Uvicorn
 EXPOSE 8000
 
