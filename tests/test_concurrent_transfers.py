@@ -8,7 +8,7 @@ import threading # Para lanzar peticiones simultáneas
 import logging
 
 # Importar la URL base y fixtures desde conftest
-from conftest import GATEWAY_URL
+from conftest import GATEWAY_URL, central_deposit
 
 # Configurar logger
 logger = logging.getLogger(__name__)
@@ -44,7 +44,7 @@ def transfer_thread(token: str, amount: float, destination: str, results: list, 
         result_status = "TIMEOUT"
         logger.error(f"Hilo {index}: Timeout en la transferencia.")
     except requests.exceptions.RequestException as e:
-        status_code = e.response.status_code if e.response else "CONN_ERROR"
+        status_code = e.response.status_code if e.response is not None else "CONN_ERROR"
         results[index] = status_code # Guardamos el código de error
         result_status = status_code
         logger.error(f"Hilo {index}: Error en la transferencia -> Status {status_code} - Error: {e}")
@@ -62,7 +62,6 @@ def test_concurrent_transfers_prevent_overdraft(test_user_token, auth_headers):
     Lanza múltiples transferencias simultáneas que exceden el saldo
     y comprueba que solo un número apropiado de ellas tenga éxito (status 201).
     """
-    deposit_url = f"{GATEWAY_URL}/ledger/deposit"
     balance_url = f"{GATEWAY_URL}/balance/me"
     initial_deposit = 1000.0 # Saldo inicial para la prueba
     num_threads = 5 # Número de transferencias simultáneas
@@ -76,11 +75,10 @@ def test_concurrent_transfers_prevent_overdraft(test_user_token, auth_headers):
     try:
         # 1. Asegurar saldo inicial
         print(f"[Test] Concurrencia: Depositando saldo inicial de {initial_deposit}...")
-        deposit_key = str(uuid.uuid4())
-        deposit_headers = {**auth_headers, "Idempotency-Key": deposit_key}
-        requests.post(deposit_url, json={"amount": initial_deposit}, headers=deposit_headers, timeout=15).raise_for_status()
+        # Depósito por el webhook de la API Central (único flujo de depósito del Gateway)
+        central_deposit(test_user_token["user_id"], initial_deposit).raise_for_status()
         time.sleep(1) # Pequeña pausa para asegurar que el depósito se procese
-        initial_balance = requests.get(balance_url, headers=auth_headers, timeout=10).json()["balance"]
+        initial_balance = float(requests.get(balance_url, headers=auth_headers, timeout=10).json()["balance"])
         print(f"[Test] Concurrencia: Saldo inicial confirmado = {initial_balance}")
         # Verificación rápida por si acaso
         assert initial_balance == pytest.approx(initial_deposit), "El depósito inicial falló o el saldo no es el esperado."
@@ -125,7 +123,7 @@ def test_concurrent_transfers_prevent_overdraft(test_user_token, auth_headers):
         # assert (success_count + insufficient_funds_count) <= num_threads # Permitir otros errores
 
         # --- Verificación Crítica del Saldo Final ---
-        final_balance = requests.get(balance_url, headers=auth_headers, timeout=10).json()["balance"]
+        final_balance = float(requests.get(balance_url, headers=auth_headers, timeout=10).json()["balance"])
         print(f"[Test] Concurrencia: Saldo final = {final_balance}")
         # El saldo final debe ser el inicial menos el total de las transferencias exitosas
         expected_final_balance = initial_deposit - (success_count * transfer_amount)
@@ -137,8 +135,8 @@ def test_concurrent_transfers_prevent_overdraft(test_user_token, auth_headers):
     except requests.exceptions.Timeout:
          pytest.fail(f"Fallo en prueba de concurrencia: Timeout en operaciones.")
     except requests.exceptions.RequestException as e:
-        error_text = e.response.text if e.response else "Sin respuesta"
-        pytest.fail(f"Fallo en prueba de concurrencia: Error en petición. Status: {e.response.status_code if e.response else 'N/A'}. Error: {e}\nRespuesta: {error_text}")
+        error_text = e.response.text if e.response is not None else "Sin respuesta"
+        pytest.fail(f"Fallo en prueba de concurrencia: Error en petición. Status: {e.response.status_code if e.response is not None else 'N/A'}. Error: {e}\nRespuesta: {error_text}")
     except AssertionError as e:
         pytest.fail(f"Fallo en prueba de concurrencia: Verificación fallida - {e}")
     except Exception as e:

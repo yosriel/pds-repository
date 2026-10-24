@@ -8,7 +8,7 @@ from conftest import GATEWAY_URL
 
 def test_get_initial_balance(auth_headers):
     """
-    Verifica que el endpoint /balance/me devuelve correctamente el saldo inicial (0.0 USD)
+    Verifica que el endpoint /balance/me devuelve correctamente el saldo inicial (0.0)
     para un usuario recién registrado.
     Utiliza el token obtenido de la fixture 'auth_headers'.
     """
@@ -26,15 +26,14 @@ def test_get_initial_balance(auth_headers):
         assert isinstance(account_data, dict), "La respuesta debe ser un diccionario JSON."
         assert "user_id" in account_data, "La respuesta debe contener 'user_id'."
         assert "balance" in account_data, "La respuesta debe contener 'balance'."
-        assert "currency" in account_data, "La respuesta debe contener 'currency'."
+        # AccountResponse (balance_service/schemas.py) ya no incluye 'currency'; no se verifica.
 
-        # Verifica los valores iniciales esperados
-        assert account_data["balance"] == 0.0, \
+        # Verifica los valores iniciales esperados.
+        # balance es Decimal en el esquema y puede llegar como string ("0.00"): se convierte a float.
+        assert float(account_data["balance"]) == 0.0, \
             f"Saldo inicial incorrecto. Esperado 0.0, recibido {account_data['balance']}."
-        assert account_data["currency"] == "USD", \
-            f"Moneda inicial incorrecta. Esperado 'USD', recibido '{account_data['currency']}'."
 
-        print(f"[Test] Saldo inicial (0.0 USD) verificado correctamente.")
+        print(f"[Test] Saldo inicial (0.0) verificado correctamente.")
 
     except requests.exceptions.Timeout:
          pytest.fail(f"Fallo en la prueba: Timeout al llamar a {balance_url}.")

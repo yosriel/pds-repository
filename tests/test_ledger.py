@@ -6,7 +6,7 @@ import uuid
 import logging # Añadido para logging en pruebas
 
 # Importar la URL base y fixtures desde conftest
-from conftest import GATEWAY_URL
+from conftest import GATEWAY_URL, central_deposit
 
 # Configurar un logger simple para las pruebas
 logger = logging.getLogger(__name__)
@@ -27,34 +27,32 @@ def get_current_balance(headers: dict) -> float:
 
 # --- Pruebas ---
 
-def test_deposit_updates_balance(auth_headers, idempotency_key):
+def test_deposit_updates_balance(test_user_token, auth_headers):
     """
-    Verifica el flujo de depósito BDI:
+    Verifica el flujo de depósito entrante (webhook de la API Central):
     1. Obtiene el saldo inicial.
-    2. Realiza un depósito usando una clave de idempotencia.
-    3. Verifica que la transacción se completó.
+    2. Envía un depósito a /api/v1/central/deposit con el token del webhook.
+    3. Verifica que el Gateway/Ledger confirmó el abono.
     4. Obtiene el saldo final y verifica que aumentó correctamente.
     """
-    deposit_url = f"{GATEWAY_URL}/ledger/deposit"
+    deposit_url = f"{GATEWAY_URL}/api/v1/central/deposit"
     deposit_amount = 150.75
-    headers = {**auth_headers, "Idempotency-Key": idempotency_key}
-    payload = {"amount": deposit_amount} # El Gateway inyectará el user_id
 
     print(f"\n[Test] Depósito: Verificando actualización de saldo...")
     try:
         initial_balance = get_current_balance(auth_headers)
         print(f"[Test] Depósito: Saldo inicial = {initial_balance}")
 
-        print(f"[Test] Depósito: Realizando depósito de {deposit_amount} con key {idempotency_key}...")
-        r_deposit = requests.post(deposit_url, json=payload, headers=headers, timeout=15)
+        print(f"[Test] Depósito: Realizando depósito central de {deposit_amount}...")
+        r_deposit = central_deposit(test_user_token["user_id"], deposit_amount)
         r_deposit.raise_for_status()
-        deposit_tx = r_deposit.json()
-        print(f"[Test] Depósito: Respuesta recibida -> {deposit_tx}")
+        deposit_resp = r_deposit.json()
+        print(f"[Test] Depósito: Respuesta recibida -> {deposit_resp}")
 
-        assert deposit_tx.get("status") == "COMPLETED", \
-            f"Estado de transacción incorrecto. Esperado 'COMPLETED', recibido '{deposit_tx.get('status')}'"
-        assert deposit_tx.get("amount") == deposit_amount, \
-            f"Monto de transacción incorrecto. Esperado {deposit_amount}, recibido {deposit_tx.get('amount')}"
+        assert deposit_resp.get("success") is True, \
+            f"El webhook no confirmó el abono. Respuesta: {deposit_resp}"
+        assert deposit_resp.get("localTransactionId"), \
+            "El webhook no devolvió el ID de transacción local."
 
         # --- Verificación Crítica del Saldo ---
         final_balance = get_current_balance(auth_headers)
@@ -69,27 +67,26 @@ def test_deposit_updates_balance(auth_headers, idempotency_key):
     except requests.exceptions.Timeout:
          pytest.fail(f"Fallo en prueba de depósito: Timeout al llamar a {deposit_url}.")
     except requests.exceptions.RequestException as e:
-        error_text = e.response.text if e.response else "Sin respuesta"
-        pytest.fail(f"Fallo en prueba de depósito: Error en {deposit_url}. Status: {e.response.status_code if e.response else 'N/A'}. Error: {e}\nRespuesta: {error_text}")
+        error_text = e.response.text if e.response is not None else "Sin respuesta"
+        pytest.fail(f"Fallo en prueba de depósito: Error en {deposit_url}. Status: {e.response.status_code if e.response is not None else 'N/A'}. Error: {e}\nRespuesta: {error_text}")
     except (AssertionError, KeyError) as e:
         pytest.fail(f"Fallo en prueba de depósito: Verificación fallida - {e}")
     except Exception as e:
         pytest.fail(f"Fallo inesperado en prueba de depósito: {e}")
 
 
-def test_deposit_idempotency(auth_headers, idempotency_key):
+def test_deposit_idempotency(test_user_token, auth_headers):
     """
-    Verifica la idempotencia del depósito:
+    Verifica la idempotencia del depósito central:
     1. Obtiene saldo inicial.
-    2. Realiza un depósito con una clave.
-    3. Realiza el MISMO depósito con la MISMA clave.
-    4. Verifica que el ID de transacción devuelto sea el mismo.
+    2. Envía un depósito con un centralTransactionId.
+    3. Reenvía el MISMO depósito con el MISMO centralTransactionId (reintento de la Central).
+    4. Verifica que el ID de transacción local devuelto sea el mismo.
     5. Verifica que el saldo solo haya aumentado UNA VEZ.
     """
-    deposit_url = f"{GATEWAY_URL}/ledger/deposit"
+    deposit_url = f"{GATEWAY_URL}/api/v1/central/deposit"
     deposit_amount = 50.0
-    headers = {**auth_headers, "Idempotency-Key": idempotency_key} # Usar la MISMA clave
-    payload = {"amount": deposit_amount}
+    central_tx_id = f"test-{uuid.uuid4()}" # Usar el MISMO ID en ambos envíos
 
     print(f"\n[Test] Idempotencia Depósito: Verificando depósito único...")
     try:
@@ -97,20 +94,18 @@ def test_deposit_idempotency(auth_headers, idempotency_key):
         print(f"[Test] Idempotencia Depósito: Saldo inicial = {initial_balance}")
 
         # --- Primer Depósito ---
-        print(f"[Test] Idempotencia Depósito: Realizando primer depósito de {deposit_amount} con key {idempotency_key}...")
-        r1 = requests.post(deposit_url, json=payload, headers=headers, timeout=15)
+        print(f"[Test] Idempotencia Depósito: Primer depósito de {deposit_amount} (central ID {central_tx_id})...")
+        r1 = central_deposit(test_user_token["user_id"], deposit_amount, central_tx_id)
         r1.raise_for_status()
-        tx1 = r1.json()
-        tx1_id = tx1.get("id")
+        tx1_id = r1.json().get("localTransactionId")
         assert tx1_id, "El primer depósito no devolvió un ID de transacción."
         print(f"[Test] Idempotencia Depósito: Primer depósito OK (ID: {tx1_id}).")
 
         # --- Segundo Depósito (Duplicado) ---
-        print(f"[Test] Idempotencia Depósito: Realizando segundo depósito (duplicado) con la misma key...")
-        r2 = requests.post(deposit_url, json=payload, headers=headers, timeout=15)
-        r2.raise_for_status() # Esperamos que devuelva 2xx (la transacción original)
-        tx2 = r2.json()
-        tx2_id = tx2.get("id")
+        print(f"[Test] Idempotencia Depósito: Reenviando el mismo depósito...")
+        r2 = central_deposit(test_user_token["user_id"], deposit_amount, central_tx_id)
+        r2.raise_for_status() # Esperamos 200 con la transacción original
+        tx2_id = r2.json().get("localTransactionId")
         assert tx2_id, "El segundo depósito (duplicado) no devolvió un ID de transacción."
         print(f"[Test] Idempotencia Depósito: Segundo depósito OK (ID: {tx2_id}).")
 
@@ -130,15 +125,15 @@ def test_deposit_idempotency(auth_headers, idempotency_key):
     except requests.exceptions.Timeout:
          pytest.fail(f"Fallo en prueba de idempotencia: Timeout al llamar a {deposit_url}.")
     except requests.exceptions.RequestException as e:
-        error_text = e.response.text if e.response else "Sin respuesta"
-        pytest.fail(f"Fallo en prueba de idempotencia: Error en {deposit_url}. Status: {e.response.status_code if e.response else 'N/A'}. Error: {e}\nRespuesta: {error_text}")
+        error_text = e.response.text if e.response is not None else "Sin respuesta"
+        pytest.fail(f"Fallo en prueba de idempotencia: Error en {deposit_url}. Status: {e.response.status_code if e.response is not None else 'N/A'}. Error: {e}\nRespuesta: {error_text}")
     except (AssertionError, KeyError) as e:
         pytest.fail(f"Fallo en prueba de idempotencia: Verificación fallida - {e}")
     except Exception as e:
         pytest.fail(f"Fallo inesperado en prueba de idempotencia: {e}")
 
 
-def test_transfer_bdi_to_bdi_updates_balance(auth_headers, idempotency_key):
+def test_transfer_bdi_to_bdi_updates_balance(test_user_token, auth_headers, idempotency_key):
     """
     Verifica el flujo de transferencia BDI -> BDI (a Happy Money simulado):
     1. Asegura fondos depositando primero.
@@ -162,10 +157,8 @@ def test_transfer_bdi_to_bdi_updates_balance(auth_headers, idempotency_key):
     try:
         # 1. Asegurar fondos suficientes
         print("[Test] Transferencia BDI->BDI: Depositando fondos iniciales...")
-        deposit_key = str(uuid.uuid4())
-        deposit_headers = {**auth_headers, "Idempotency-Key": deposit_key}
         # Depositamos suficiente para cubrir la transferencia y posibles pruebas anteriores
-        requests.post(f"{GATEWAY_URL}/ledger/deposit", json={"amount": transfer_amount + 200.0}, headers=deposit_headers, timeout=15).raise_for_status()
+        central_deposit(test_user_token["user_id"], transfer_amount + 200.0).raise_for_status()
 
         initial_balance = get_current_balance(auth_headers)
         print(f"[Test] Transferencia BDI->BDI: Saldo inicial = {initial_balance}")
@@ -197,8 +190,8 @@ def test_transfer_bdi_to_bdi_updates_balance(auth_headers, idempotency_key):
     except requests.exceptions.Timeout:
          pytest.fail(f"Fallo en prueba de transferencia BDI->BDI: Timeout al llamar a {transfer_url}.")
     except requests.exceptions.RequestException as e:
-        error_text = e.response.text if e.response else "Sin respuesta"
-        pytest.fail(f"Fallo en prueba de transferencia BDI->BDI: Error en {transfer_url}. Status: {e.response.status_code if e.response else 'N/A'}. Error: {e}\nRespuesta: {error_text}")
+        error_text = e.response.text if e.response is not None else "Sin respuesta"
+        pytest.fail(f"Fallo en prueba de transferencia BDI->BDI: Error en {transfer_url}. Status: {e.response.status_code if e.response is not None else 'N/A'}. Error: {e}\nRespuesta: {error_text}")
     except (AssertionError, KeyError) as e:
         pytest.fail(f"Fallo en prueba de transferencia BDI->BDI: Verificación fallida - {e}")
     except Exception as e:
@@ -246,8 +239,8 @@ def test_transfer_insufficient_funds(auth_headers, idempotency_key):
     except requests.exceptions.RequestException as e:
         # Si el error NO es 400, la prueba falla
         if e.response is None or e.response.status_code != 400:
-             error_text = e.response.text if e.response else "Sin respuesta"
-             pytest.fail(f"Fallo en prueba de fondos insuficientes: Error inesperado en {transfer_url}. Status: {e.response.status_code if e.response else 'N/A'}. Error: {e}\nRespuesta: {error_text}")
+             error_text = e.response.text if e.response is not None else "Sin respuesta"
+             pytest.fail(f"Fallo en prueba de fondos insuficientes: Error inesperado en {transfer_url}. Status: {e.response.status_code if e.response is not None else 'N/A'}. Error: {e}\nRespuesta: {error_text}")
         else:
              # Si SÍ es 400, la prueba pasa (verificamos saldo igualmente por si acaso)
              final_balance = get_current_balance(auth_headers)

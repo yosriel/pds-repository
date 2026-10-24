@@ -6,83 +6,97 @@ Define la URL base del Gateway y crea un usuario de prueba con token al inicio d
 import pytest
 import requests
 import uuid
-from jose import jwt # Necesario para decodificar el token (usa python-jose)
-import os # Para leer JWT_SECRET_KEY del entorno (o default)
+import random
+import os # Para leer CENTRAL_WALLET_TOKEN del entorno (o default)
 from dotenv import load_dotenv
 
-# Cargar variables de entorno (para JWT_SECRET_KEY)
-# Asume que hay un .env en la raíz del proyecto o que la variable está en el entorno
-load_dotenv(dotenv_path='./auth_service/.env')
+# Cargar variables de entorno (para CENTRAL_WALLET_TOKEN)
+# Asume que hay un .env en gateway_service/ o que la variable está en el entorno
+load_dotenv(dotenv_path='./gateway_service/.env')
 
 # URL base del API Gateway
 GATEWAY_URL = "http://localhost:8080"
-# Secreto para decodificar el token (debe coincidir con auth_service/utils.py y .env)
-JWT_SECRET = os.getenv("JWT_SECRET_KEY", "default_insecure_secret_key_change_this_immediately")
-ALGORITHM = "HS256"
+# Token que el Gateway exige en el webhook de la API Central (ver gateway_service/.env.example)
+CENTRAL_WALLET_TOKEN = os.getenv("CENTRAL_WALLET_TOKEN", "pixel-token")
+TEST_PASSWORD = "password123" # El esquema UserCreate exige mínimo 8 caracteres
+
+
+def build_register_payload(email: str = None, password: str = TEST_PASSWORD) -> dict:
+    """
+    Construye un payload válido para /auth/register según el esquema UserCreate actual:
+    DNI de 8 dígitos, email, contraseña (>= 8) y celular (9 a 15 caracteres).
+    DNI y celular son únicos en auth_service, por eso se generan aleatorios.
+    """
+    # Se evita 99999999 (DNI reservado como backdoor de pruebas en auth_service)
+    dni = f"{random.randint(10000000, 99999998)}"
+    phone = f"9{random.randint(0, 99999999):08d}"
+    return {
+        "dni": dni,
+        "email": email or f"testuser_{uuid.uuid4()}@example.com",
+        "password": password,
+        "phone_number": phone,
+    }
+
+
+def register_and_login(register_payload: dict) -> dict:
+    """
+    Registra un usuario y luego inicia sesión.
+    Devuelve un diccionario con email, phone_number, user_id y token.
+    """
+    register_url = f"{GATEWAY_URL}/auth/register"
+    r_register = requests.post(register_url, json=register_payload, timeout=20)
+    r_register.raise_for_status()
+
+    login_url = f"{GATEWAY_URL}/auth/login"
+    login_payload = {"username": register_payload["email"], "password": register_payload["password"]} # username = email para login form
+    r_login = requests.post(login_url, data=login_payload, timeout=10)
+    r_login.raise_for_status()
+    token_data = r_login.json()
+
+    return {
+        "email": register_payload["email"],
+        "phone_number": register_payload["phone_number"],
+        "user_id": token_data["user_id"], # /auth/login devuelve user_id junto al token
+        "token": token_data["access_token"],
+    }
+
+
+def central_deposit(user_id: int, amount: float, central_tx_id: str = None) -> requests.Response:
+    """
+    Abona saldo a un usuario mediante el webhook de la API Central (/api/v1/central/deposit),
+    que es el único flujo de depósito expuesto por el Gateway en esta versión.
+    La idempotencia se basa en 'centralTransactionId': reenviar el mismo ID no duplica el abono.
+    """
+    deposit_url = f"{GATEWAY_URL}/api/v1/central/deposit"
+    payload = {
+        "internalWalletId": user_id,
+        "monto": amount,
+        "centralTransactionId": central_tx_id or f"test-{uuid.uuid4()}",
+        "fromAppName": "PYTEST",
+        "fromUserName": "Suite de pruebas",
+    }
+    headers = {"X-Wallet-Token": CENTRAL_WALLET_TOKEN}
+    return requests.post(deposit_url, json=payload, headers=headers, timeout=15)
+
 
 @pytest.fixture(scope="session")
 def test_user_token():
     """
     Fixture de sesión: Se ejecuta una vez al inicio de todas las pruebas.
-    1. Registra un usuario único para la sesión de pruebas.
-    2. Inicia sesión con ese usuario para obtener un token JWT.
-    3. Decodifica el token para obtener el user_id.
-    4. Devuelve un diccionario con email, user_id y token.
+    1. Registra un usuario único para la sesión de pruebas (con DNI y celular).
+    2. Inicia sesión con ese usuario para obtener un token JWT y su user_id.
+    3. Devuelve un diccionario con email, phone_number, user_id y token.
     """
-    session_uuid = uuid.uuid4()
-    test_email = f"testuser_{session_uuid}@example.com"
-    test_password = "password123"
-    user_id = None
-    token = None
-
-    # --- 1. Registro ---
-    register_payload = {"email": test_email, "password": test_password}
-    register_url = f"{GATEWAY_URL}/auth/register"
+    register_payload = build_register_payload()
+    print(f"\n[Fixture] Registrando usuario de prueba: {register_payload['email']}...")
     try:
-        print(f"\n[Fixture] Registrando usuario de prueba: {test_email}...")
-        r_register = requests.post(register_url, json=register_payload, timeout=10)
-        # Permitir 201 (creado) o 400/409 (si ya existe por alguna razón)
-        if r_register.status_code not in [201, 400, 409]:
-             r_register.raise_for_status() # Lanza excepción para otros errores
-        user_data = r_register.json()
-        # Intentamos obtener el ID por si la respuesta lo incluye (depende de auth_service)
-        # user_id = user_data.get("id")
-        print(f"[Fixture] Registro OK (o usuario ya existía).")
+        user = register_and_login(register_payload)
+        print(f"[Fixture] Registro y login OK, user_id obtenido: {user['user_id']}")
+        return user
     except requests.exceptions.RequestException as e:
-        pytest.fail(f"Fallo CRÍTICO en fixture: No se pudo registrar usuario de prueba en {register_url}. Error: {e}\nRespuesta: {e.response.text if e.response else 'N/A'}")
-    except Exception as e:
-         pytest.fail(f"Fallo CRÍTICO en fixture durante registro: {e}")
-
-
-    # --- 2. Login ---
-    login_payload = {"username": test_email, "password": test_password} # username = email para login form
-    login_url = f"{GATEWAY_URL}/auth/login"
-    try:
-        print(f"[Fixture] Iniciando sesión como: {test_email}...")
-        r_login = requests.post(login_url, data=login_payload, timeout=10)
-        r_login.raise_for_status() # Falla si login no es 200 OK
-        token_data = r_login.json()
-        token = token_data.get("access_token")
-        if not token:
-             pytest.fail(f"Fallo CRÍTICO en fixture: Login exitoso pero no se recibió access_token.")
-        print(f"[Fixture] Login exitoso.")
-    except requests.exceptions.RequestException as e:
-        pytest.fail(f"Fallo CRÍTICO en fixture: No se pudo iniciar sesión en {login_url}. Error: {e}\nRespuesta: {e.response.text if e.response else 'N/A'}")
-    except Exception as e:
-         pytest.fail(f"Fallo CRÍTICO en fixture durante login: {e}")
-
-    # --- 3. Decodificar Token para obtener User ID ---
-    try:
-        payload = jwt.decode(token, JWT_SECRET, algorithms=[ALGORITHM], options={"verify_aud": False})
-        user_id_str = payload.get("sub")
-        if not user_id_str:
-             pytest.fail(f"Fallo CRÍTICO en fixture: Token decodificado no contiene 'sub' (user_id). Payload: {payload}")
-        user_id = int(user_id_str)
-        print(f"[Fixture] Token decodificado, user_id obtenido: {user_id}")
-    except (jwt.JWTError, ValueError, TypeError) as e:
-        pytest.fail(f"Fallo CRÍTICO en fixture: No se pudo decodificar el token o extraer user_id. Error: {e}")
-
-    return {"email": test_email, "user_id": user_id, "token": token}
+        pytest.fail(f"Fallo CRÍTICO en fixture: No se pudo registrar o iniciar sesión. Error: {e}\nRespuesta: {e.response.text if e.response is not None else 'N/A'}")
+    except (KeyError, ValueError) as e:
+        pytest.fail(f"Fallo CRÍTICO en fixture: Respuesta de login sin user_id o access_token. Error: {e}")
 
 
 @pytest.fixture(scope="session")

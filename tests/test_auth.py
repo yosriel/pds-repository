@@ -5,7 +5,7 @@ import uuid
 import pytest # Importar pytest para mensajes de error más claros
 
 # Importar la URL base desde conftest
-from conftest import GATEWAY_URL
+from conftest import GATEWAY_URL, build_register_payload
 
 def test_register_duplicate_email(test_user_token):
     """
@@ -14,7 +14,8 @@ def test_register_duplicate_email(test_user_token):
     Utiliza el email del usuario creado en la fixture 'test_user_token'.
     """
     existing_email = test_user_token['email']
-    register_payload = {"email": existing_email, "password": "some_other_password"}
+    # Payload completo (DNI y celular nuevos) para que el rechazo se deba solo al email repetido
+    register_payload = build_register_payload(email=existing_email, password="some_other_password")
     register_url = f"{GATEWAY_URL}/auth/register"
 
     print(f"\n[Test] Intentando registrar email duplicado: {existing_email}...")
