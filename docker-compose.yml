@@ -1,5 +1,9 @@
 # docker-compose.yml (Versión Final Corregida y Limpia)
 
+# Nombre de proyecto propio: evita compartir volúmenes (y el esquema de MariaDB)
+# con otra copia del repositorio que también se llame "billetera-digital".
+name: pixel-money-v2
+
 services:
 
   # -------------------------

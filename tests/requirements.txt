@@ -1,0 +1,11 @@
+# Dependencias para ejecutar tests/ (instalar con: pip install -r tests/requirements.txt)
+pytest
+pytest-cov
+requests
+python-dotenv
+# Necesarias para importar balance_service en tests/unit
+fastapi
+sqlalchemy
+pydantic
+httpx
+prometheus-client

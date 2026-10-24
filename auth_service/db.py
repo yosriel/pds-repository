@@ -32,6 +32,10 @@ if missing_vars:
 
 SQLALCHEMY_DATABASE_URL = f"mysql+pymysql://{DB_USER}:{DB_PASS}@{DB_HOST}/{DB_NAME}"
 
+# SSL obligatorio en TiDB Cloud; en el MariaDB local de Docker se desactiva con DB_SSL=false
+DB_SSL = os.getenv("DB_SSL", "true").lower() != "false"
+SSL_CONNECT_ARGS = {"ssl": {"ca": "/etc/ssl/certs/ca-certificates.crt"}} if DB_SSL else {}
+
 
 
 engine = None
@@ -48,11 +52,7 @@ while attempts < max_attempts and engine is None:
         engine = create_engine(
             SQLALCHEMY_DATABASE_URL, 
             pool_pre_ping=True,
-            connect_args={
-                "ssl": {
-                    "ca": "/etc/ssl/certs/ca-certificates.crt"
-                }
-            }
+            connect_args=SSL_CONNECT_ARGS
         )
 
         # Intenta conectar para verificar credenciales Y que la BD exista

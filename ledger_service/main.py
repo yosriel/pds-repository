@@ -151,7 +151,10 @@ def check_idempotency(session: Session, key: str) -> Optional[uuid.UUID]:
         key_uuid = uuid.UUID(key)
         query = SimpleStatement(f"SELECT transaction_id FROM {KEYSPACE}.idempotency_keys WHERE key = %s")
         result = session.execute(query, (key_uuid,)).one()
-        return result.transaction_id if result else None
+        if not result:
+            return None
+        # La sesión usa dict_factory (cassandra_db.py): la fila llega como dict, no como tupla con atributos
+        return result["transaction_id"] if isinstance(result, dict) else result.transaction_id
     except (ValueError, TypeError):
         logger.warning(f"Clave de idempotencia inválida recibida: {key}")
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Formato de Idempotency-Key inválido (debe ser UUID)")
