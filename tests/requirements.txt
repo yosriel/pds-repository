@@ -9,3 +9,5 @@ sqlalchemy
 pydantic
 httpx
 prometheus-client
+# S4 (tests/test_security.py) consulta MariaDB
+pymysql
