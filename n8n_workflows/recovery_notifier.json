@@ -23,8 +23,8 @@
         "operation": "send",
         "fromEmail": "watchdog@pixlmoney.local",
         "toEmail": "devops@pixlmoney.local",
-        "subject": "[Watchdog] Servicio recuperado: {{$json.body.container}}",
-        "text": "El script Watchdog ha realizado una acción sobre un contenedor:\n\nContenedor: {{$json.body.container}}\nAcción: {{$json.body.action}}\nDetalle: {{$json.body.detail}}\nHora: {{$json.body.timestamp}}"
+        "subject": "=[Watchdog] Servicio recuperado: {{$json.body.container}}",
+        "text": "=El script Watchdog ha realizado una acción sobre un contenedor:\n\nContenedor: {{$json.body.container}}\nAcción: {{$json.body.action}}\nDetalle: {{$json.body.detail}}\nHora: {{$json.body.timestamp}}"
       },
       "id": "Email_Recovery",
       "name": "Send Recovery Email",
