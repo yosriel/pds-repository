@@ -30,4 +30,7 @@ logs/
 
 # Reportes de cobertura de pruebas
 .coverage
-htmlcov/
+htmlcov/CONTEXTO_PROYECTO.md
+
+# Resultados de Locust (pool.json guarda tokens de prueba)
+tests/performance/results/
