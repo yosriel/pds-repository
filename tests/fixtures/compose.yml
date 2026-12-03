@@ -1,0 +1,20 @@
+services:
+  auth_service:
+    environment:
+      DECOLECTA_API_URL: http://fixtures:8099/dni
+      DECOLECTA_TOKEN: example-fixture-reniec
+      CENTRAL_API_URL: http://fixtures:8099
+  balance_service:
+    environment:
+      DECOLECTA_API_URL: http://fixtures:8099/dni
+      DECOLECTA_TOKEN: example-fixture-reniec
+  ledger_service:
+    environment:
+      CENTRAL_API_URL: http://fixtures:8099
+  fixtures:
+    image: python:3.11-slim
+    command: ["python", "/providers.py"]
+    volumes:
+      - ./tests/fixtures/providers.py:/providers.py:ro
+    networks:
+      - wallet_net
