@@ -311,6 +311,8 @@ def change_user_password(
 ):
     """Cambia la contraseña del usuario validando la actual."""
     logger.info(f"Intento de cambio de contraseña para user_id: {user_id}")
+    if req.new_password != req.confirm_password:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Las contraseñas no coinciden.")
     
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
