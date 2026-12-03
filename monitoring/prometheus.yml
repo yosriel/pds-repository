@@ -19,11 +19,13 @@ scrape_configs:
       - targets: [
           'gateway_service:8080',    # Puerto interno 8080
           'auth_service:8000',       # Puerto interno 8000
-          'balance_service:8000',    # Puerto interno 8000
-          'ledger_service:8000',     # Puerto interno 8000
           'group_service:8000',      # Puerto interno 8000
           'interbank_service:8000'   # Puerto interno 8000
         ]
+    dns_sd_configs:
+      - names: ['balance_service', 'ledger_service']
+        type: A
+        port: 8000
     # Ruta estándar donde los servicios exponen sus métricas.
     metrics_path: /metrics
 
