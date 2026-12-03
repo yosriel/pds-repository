@@ -1,6 +1,7 @@
 # Archivos de entorno (contienen secretos)
 .env
 **/.env
+**/secure-connect-*.zip
 
 # Directorios de caché y artefactos de Python
 __pycache__/

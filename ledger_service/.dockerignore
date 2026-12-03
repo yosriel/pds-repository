@@ -1,0 +1,6 @@
+.env
+.env.*
+secure-connect-*.zip
+*.key
+*.jks
+*.pfx
