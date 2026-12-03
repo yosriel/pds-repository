@@ -17,10 +17,9 @@ groups:
       # --- Regla: Tasa Alta de Errores HTTP 5xx ---
       # Se activa si la tasa de respuestas con código 5xx (errores de servidor)
       # supera el 5% en los últimos 2 minutos.
-      # NOTA: Asume que el middleware exporta una métrica llamada 'http_requests_total'
-      # con etiquetas 'status_code', 'job', 'instance'.
+      # El Gateway exporta gateway_requests_total con la etiqueta status_code.
       - alert: TasaErrores5xxAlta
-        expr: (sum by (job, instance) (rate(http_requests_total{status_code=~"5.."}[2m]))) / (sum by (job, instance) (rate(http_requests_total[2m]))) > 0.05
+        expr: (sum by (job, instance) (rate(gateway_requests_total{status_code=~"5.."}[2m]))) / (sum by (job, instance) (rate(gateway_requests_total[2m]))) > 0.05
         for: 2m # Espera 2 minutos de tasa alta continua
         labels:
           severity: warning
@@ -31,9 +30,9 @@ groups:
       # --- Regla: Latencia Alta de Peticiones (Percentil 95) ---
       # Se activa si el percentil 95 de la latencia de las peticiones HTTP
       # en los últimos 5 minutos supera 1 segundo.
-      # NOTA: Asume que el middleware exporta una métrica Histogram llamada 'http_request_latency_seconds'.
+      # El Gateway exporta el histograma gateway_request_latency_seconds.
       - alert: LatenciaPeticionAltaP95
-        expr: histogram_quantile(0.95, sum by (le, job, instance) (rate(http_request_latency_seconds_bucket[5m]))) > 1.0
+        expr: histogram_quantile(0.95, sum by (le, job, instance) (rate(gateway_request_latency_seconds_bucket[5m]))) > 1.0
         for: 5m # Espera 5 minutos de latencia alta continua
         labels:
           severity: warning
