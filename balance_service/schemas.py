@@ -35,6 +35,10 @@ class LoanResponse(BaseModel):
     created_at: datetime
     
     model_config = ConfigDict(from_attributes=True)
+
+
+class LoanPaymentRequest(BaseModel):
+    amount: Decimal | None = Field(default=None, gt=0, max_digits=10, decimal_places=2)
 # --- FIN DE CLASE QUE FALTABA ---
 
 class AccountResponse(BaseModel):
