@@ -13,6 +13,17 @@ from service_apps import load_service
 
 
 @pytest.fixture(scope="session")
+def gateway_app():
+    return load_service("gateway_service", env={
+        "AUTH_SERVICE_URL": "http://auth.test",
+        "BALANCE_SERVICE_URL": "http://balance.test",
+        "LEDGER_SERVICE_URL": "http://ledger.test",
+        "GROUP_SERVICE_URL": "http://group.test",
+        "CENTRAL_WALLET_TOKEN": "fixture-central-token",
+    })
+
+
+@pytest.fixture(scope="session")
 def auth_app():
     database = ModuleType("db")
     database.engine = create_engine(

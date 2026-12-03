@@ -82,7 +82,6 @@ PUBLIC_ROUTES = [
     "/docs",
     "/openapi.json",
     "/api/v1/central/deposit",
-    "/bank/stats"  
 ]
 
 
@@ -138,7 +137,7 @@ async def combined_middleware(request: Request, call_next):
             return response
         # --- Lógica de Seguridad (Autenticación) ---
         request.state.user_id = user_id # Inicializar
-        is_public = any(request.url.path.startswith(p) for p in PUBLIC_ROUTES)
+        is_public = request.url.path in PUBLIC_ROUTES or request.url.path == "/docs/oauth2-redirect"
 
         if not is_public:
             token = request.headers.get("Authorization")
@@ -945,7 +944,7 @@ async def proxy_transfer_central(request: Request, user_id: int = Depends(get_cu
 
 
 @app.get("/bank/stats", tags=["Bank Admin"])
-async def proxy_bank_stats(request: Request):
+async def proxy_bank_stats(request: Request, user_id: int = Depends(get_current_user_id)):
     """Proxy para ver las ganancias del banco (Balance Service)."""
     return await forward_request(request, f"{BALANCE_URL}/bank/stats")
 
