@@ -7,6 +7,7 @@ import bcrypt
 import smtplib
 from email.message import EmailMessage
 from datetime import datetime, timedelta, timezone
+from fastapi import HTTPException, status
 from passlib.context import CryptContext
 from jose import JWTError, jwt
 from dotenv import load_dotenv
@@ -46,41 +47,35 @@ DECOLECTA_API_URL = os.getenv("DECOLECTA_API_URL", "https://api.decolecta.com/v1
 DECOLECTA_TOKEN = os.getenv("DECOLECTA_TOKEN")
 
 async def get_name_from_reniec(dni: str) -> str:
-    """
-    Consulta la API de RENIEC para obtener el nombre a partir del DNI.
-    """
-    if dni == "99999999": return "Usuario de Prueba" # Backdoor
-
+    """Obtiene el nombre confirmado por RENIEC antes de registrar al usuario."""
     if not DECOLECTA_TOKEN:
-        logger.warning("DECOLECTA_TOKEN no configurado. Usando nombre genérico.")
-        return "Ciudadano Sin Identificar"
+        logger.error("DECOLECTA_TOKEN no configurado.")
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Validación de identidad no disponible.")
 
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
-            url = f"{DECOLECTA_API_URL}?numero={dni}"
-            headers = {"Authorization": f"Bearer {DECOLECTA_TOKEN}"}
-            
-            response = await client.get(url, headers=headers)
-            
-            if response.status_code == 200:
-                data = response.json()
-                nombre = data.get("full_name")
-                if not nombre:
-                     # Intento de fallback
-                     nombres = data.get('nombres', '')
-                     ap_pat = data.get('apellido_paterno', '')
-                     ap_mat = data.get('apellido_materno', '')
-                     nombre = f"{nombres} {ap_pat} {ap_mat}".strip()
-                return nombre or "Ciudadano Peruano"
-            else:
-                logger.error(f"RENIEC API Error {response.status_code}: {response.text}")
-                # Fallback seguro para no bloquear registro si RENIEC cae
-                return "Usuario Validado (RENIEC Error)" 
-                
-    except Exception as e:
-        logger.error(f"Error conectando con RENIEC: {e}")
-        return "Usuario Validado (Error Conexión)"
+            response = await client.get(
+                DECOLECTA_API_URL,
+                params={"numero": dni},
+                headers={"Authorization": f"Bearer {DECOLECTA_TOKEN}"},
+            )
+        if response.status_code in (400, 404, 422):
+            raise HTTPException(422, "DNI no validado por RENIEC.")
+        response.raise_for_status()
+        data = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("No se pudo validar el DNI con RENIEC: %s", type(exc).__name__)
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Validación de identidad no disponible.") from exc
 
+    if not isinstance(data, dict) or data.get("success") is False or str(data.get("numero", dni)) != dni:
+        raise HTTPException(422, "DNI no validado por RENIEC.")
+    name = data.get("full_name")
+    if not isinstance(name, str) or not name.strip():
+        parts = (data.get(field) for field in ("nombres", "apellido_paterno", "apellido_materno"))
+        name = " ".join(part.strip() for part in parts if isinstance(part, str) and part.strip())
+    if not name:
+        raise HTTPException(422, "DNI no validado por RENIEC.")
+    return name.strip()
 
 
 
