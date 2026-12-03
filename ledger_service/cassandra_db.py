@@ -43,21 +43,23 @@ def get_cassandra_session() -> Session:
     attempts = 0
     max_attempts = 30
     retry_delay = 5
+    use_astra = ASTRA_DB_TOKEN and os.path.exists(ASTRA_DB_SECURE_BUNDLE_PATH)
 
     while attempts < max_attempts:
         attempts += 1
+        candidate_cluster = None
         try:
             logger.info(f"Intentando conectar a Cassandra (Intento {attempts}/{max_attempts})...")
             
             # --- MODO 1: ASTRA DB (Nube) ---
-            if ASTRA_DB_TOKEN and os.path.exists(ASTRA_DB_SECURE_BUNDLE_PATH):
+            if use_astra:
                 logger.info("Detectada configuración ASTRA DB. Conectando a la nube...")
                 cloud_config = {
                     'secure_connect_bundle': ASTRA_DB_SECURE_BUNDLE_PATH
                 }
                 # En Astra, el 'username' siempre es 'token' y el password es tu token real
                 auth_provider = PlainTextAuthProvider('token', ASTRA_DB_TOKEN)
-                cluster = Cluster(cloud=cloud_config, auth_provider=auth_provider)
+                candidate_cluster = Cluster(cloud=cloud_config, auth_provider=auth_provider)
             
             # --- MODO 2: CASSANDRA LOCAL (Docker) ---
             else:
@@ -66,39 +68,42 @@ def get_cassandra_session() -> Session:
                 if CASSANDRA_USER and CASSANDRA_PASS:
                     auth_provider = PlainTextAuthProvider(username=CASSANDRA_USER, password=CASSANDRA_PASS)
                 
-                cluster = Cluster(
+                candidate_cluster = Cluster(
                     contact_points=CASSANDRA_HOSTS,
                     port=CASSANDRA_PORT,
                     auth_provider=auth_provider,
                     protocol_version=4
                 )
 
-            session = cluster.connect()
+            candidate_session = candidate_cluster.connect()
             
             # Configuración de la sesión para devolver diccionarios (Crucial para FastAPI)
-            session.row_factory = dict_factory 
+            candidate_session.row_factory = dict_factory
             
             # Creación de Keyspace (Solo necesario en Local, Astra ya lo trae creado usualmente)
-            if not ASTRA_DB_TOKEN:
+            if not use_astra:
                 try:
                     logger.info(f"Verificando keyspace '{KEYSPACE}'...")
-                    session.execute(f"""
+                    candidate_session.execute(f"""
                         CREATE KEYSPACE IF NOT EXISTS {KEYSPACE}
                         WITH replication = {{'class': 'SimpleStrategy', 'replication_factor': '1'}}
                     """)
                 except Exception as e:
                     logger.warning(f"No se pudo crear keyspace (puede ser error de permisos o ya existe): {e}")
 
-            session.set_keyspace(KEYSPACE)
+            candidate_session.set_keyspace(KEYSPACE)
             
             # Verificamos/Creamos el esquema de tablas
-            create_keyspace_and_tables(session)
+            create_keyspace_and_tables(candidate_session)
+            cluster, session = candidate_cluster, candidate_session
             
             logger.info("Conexión a Cassandra establecida y schema verificado.")
             return session
 
         except Exception as e:
             logger.warning(f"Fallo al conectar a Cassandra: {e}. Reintentando en {retry_delay}s...")
+            if candidate_cluster is not None:
+                candidate_cluster.shutdown()
             time.sleep(retry_delay)
 
     raise Exception(f"Error fatal: No se pudo conectar a Cassandra después de {max_attempts} intentos.")
@@ -190,11 +195,3 @@ def create_keyspace_and_tables(session: Session):
         logger.warning(f"No se pudo crear índice secundario (puede no ser soportado en algunas config de Astra): {e}")
     
     logger.info("Tablas e índices verificados correctamente.")
-
-# Función para inyección de dependencias (FastAPI)
-def get_db():
-    sess = get_cassandra_session()
-    try:
-        yield sess
-    finally:
-        pass

@@ -382,20 +382,14 @@ async def delete_user(user_id: int, db: Session = Depends(get_db)):
     async with httpx.AsyncClient() as client:
         try:
             response = await client.delete(f"{BALANCE_SERVICE_URL}/accounts/{user_id}")
-            
-            # Si Balance Service dice que hay deuda (400), detenemos todo
-            if response.status_code == 400:
-                detail = response.json().get('detail', 'Deuda pendiente')
-                raise HTTPException(status.HTTP_400_BAD_REQUEST, detail)
-                
-            response.raise_for_status() # Para otros errores (500, etc)
-            
+            response.raise_for_status()
         except httpx.HTTPStatusError as e:
-            # Re-lanzamos el error específico si viene del microservicio
             if e.response.status_code == 400:
-                raise HTTPException(status.HTTP_400_BAD_REQUEST, e.response.json().get('detail'))
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, e.response.json().get("detail", "Deuda pendiente"))
             logger.error(f"Error contactando Balance Service: {e}")
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "No se pudo verificar el estado financiero.")
+        except httpx.RequestError as exc:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "No se pudo verificar el estado financiero.") from exc
 
     # 2. Si llegamos aquí, no hay deuda. Procedemos a borrar el usuario.
     try:

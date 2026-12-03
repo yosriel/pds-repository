@@ -60,12 +60,12 @@ while attempts < max_attempts and engine is None:
             logger.info("✅ Conexión a la base de datos (MariaDB) establecida exitosamente.")
 
     except exc.SQLAlchemyError as e:
+        engine = None
         logger.warning(f"Fallo al conectar a MariaDB: {e}")
         if attempts < max_attempts:
             time.sleep(wait_time)
         else:
             logger.error("No se pudo conectar a MariaDB después de %d intentos.", max_attempts)
-            engine = None
 
 
 

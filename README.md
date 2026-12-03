@@ -35,11 +35,25 @@ PIXEL_MONEY_FIXTURES=1 python -m pytest tests --ignore=tests/unit
 docker compose -p pixel-money-tests -f docker-compose.yml -f tests/fixtures/compose.yml down
 ```
 
+### Cobertura de todo el backend
+
+En una instancia de pruebas con los puertos locales disponibles, instala las dependencias de los seis servicios y levanta solo las bases y MailHog. El medidor inicia los servicios con instrumentación, ejecuta ambas suites y exige el 100 % de líneas y ramas. Genera el desglose en `htmlcov/index.html` y `htmlcov/metricas.json`.
+
+```bash
+python -m pip install -r tests/requirements.txt \
+  -r auth_service/requirements.txt -r balance_service/requirements.txt \
+  -r gateway_service/requirements.txt -r group_service/requirements.txt \
+  -r interbank_service/requirements.txt -r ledger_service/requirements.txt
+docker compose --env-file .env.example -p pixel-coverage up -d --wait mariadb cassandra1 mailhog
+./run_tests.sh coverage
+docker compose --env-file .env.example -p pixel-coverage down
+```
+
 `POST /ledger/transfer-central/quote` recibe el monto y el banco de destino, y devuelve la comisión y el débito total en soles. La comisión es S/ 0.00 por defecto y las transferencias entre usuarios de Pixel Money son gratuitas. Cuando `CENTRAL_TRANSFER_FEE` configura una comisión externa, la solicitud debe incluir la comisión cotizada en `expected_fee` y un UUID en `Idempotency-Key`. El Ledger registra por separado el importe enviado y la comisión. Si la Central rechaza la operación, se devuelve el débito completo.
 
 `POST /auth/change-password` requiere una sesión válida, la contraseña actual y una nueva contraseña de al menos ocho caracteres con su confirmación. `POST /auth/request-password-reset` recibe un correo, devuelve el mismo mensaje para cualquier dirección y limita las solicitudes por IP. En pruebas, MailHog recibe el enlace de recuperación en el puerto 8025.
 
-`POST /pay-loan` admite un abono parcial con `{"amount":"40.50"}` y liquida el saldo pendiente si se omite el monto. La respuesta indica el saldo pendiente y el estado del préstamo.
+`POST /request-loan` valida el DNI con RENIEC. `POST /pay-loan` admite un abono parcial con `{"amount":"40.50"}` y liquida el saldo pendiente si se omite el monto. La respuesta indica el saldo pendiente y el estado del préstamo.
 
 `POST /groups/{group_id}/leader-withdrawal` permite al líder retirar fondos de la junta. Las respuestas de grupo incluyen `turn_order` con los IDs de los miembros activos en orden de aceptación. Para grupos existentes, el líder y los demás miembros activos figuran primero, ordenados por ID cuando falta el historial de aceptación.
 
