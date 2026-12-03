@@ -916,6 +916,11 @@ async def receive_central_deposit(request: Request):
 
 # gateway_service/main.py
 
+@app.post("/ledger/transfer-central/quote", tags=["Ledger"])
+async def proxy_quote_central_transfer(request: Request, user_id: int = Depends(get_current_user_id)):
+    return await forward_request(request, f"{LEDGER_URL}/transfers/outbound-central/quote")
+
+
 @app.post("/ledger/transfer-central", tags=["Ledger"])
 async def proxy_transfer_central(request: Request, user_id: int = Depends(get_current_user_id)):
     try:

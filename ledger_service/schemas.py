@@ -2,7 +2,8 @@
 
 from pydantic import BaseModel, Field, UUID4, ConfigDict
 from datetime import datetime
-from typing import Optional
+from decimal import Decimal
+from typing import Annotated, Optional
 
 # --- Esquemas de Entrada (Input) ---
 
@@ -21,6 +22,19 @@ class TransferRequest(BaseModel):
     # Identificador del destinatario en el otro banco (número de celular).
     destination_phone_number: str = Field(..., min_length=9, max_length=15, description="Número de celular del destinatario.")
     description: Optional[str] = None
+
+
+CentralAmount = Annotated[Decimal, Field(gt=0, max_digits=10, decimal_places=2)]
+
+
+class CentralTransferRequest(TransferRequest):
+    amount: CentralAmount
+    expected_fee: Decimal | None = Field(default=None, ge=0, max_digits=10, decimal_places=2)
+
+
+class CentralTransferQuote(BaseModel):
+    amount: CentralAmount
+    to_bank: str = Field(min_length=1, max_length=100)
 
 class ContributionRequest(BaseModel):
     """Schema para la solicitud de aporte BDI -> BDG (Billetera Grupal)."""

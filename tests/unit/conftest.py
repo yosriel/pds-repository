@@ -31,6 +31,7 @@ def ledger_app():
         "INTERBANK_SERVICE_URL": "http://interbank.test",
         "INTERBANK_API_KEY": "fixture-interbank-token",
         "CASSANDRA_HOST": "cassandra.test",
+        "CENTRAL_TRANSFER_FEE": "0.00",
     })
 
 

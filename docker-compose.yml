@@ -131,6 +131,7 @@ services:
       GROUP_SERVICE_URL: http://group_service:8000
       CENTRAL_API_URL: ${CENTRAL_API_URL:-}
       CENTRAL_WALLET_TOKEN: ${CENTRAL_WALLET_TOKEN:-}
+      CENTRAL_TRANSFER_FEE: ${CENTRAL_TRANSFER_FEE:-0.00}
     networks:
       - wallet_net
     depends_on:
