@@ -41,6 +41,8 @@ El caso de Central verifica el movimiento contable y el débito exacto del monto
 
 `POST /pay-loan` admite un abono parcial con `{"amount":"40.50"}` y liquida el saldo pendiente si se omite el monto. La respuesta indica el saldo pendiente y el estado del préstamo.
 
+`POST /groups/{group_id}/leader-withdrawal` permite al líder retirar fondos de la junta. El modelo actual registra membresías, saldos y solicitudes de retiro. La redistribución de turnos requiere un contrato de turnos.
+
 ## Escalado y monitoreo
 
 ```bash

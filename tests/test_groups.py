@@ -215,3 +215,40 @@ def test_group_contribution(setup_funds, created_group, auth_headers, idempotenc
         pytest.fail(f"Fallo en prueba de aporte BDG: Verificación fallida - {e}")
     except Exception as e:
         pytest.fail(f"Fallo inesperado en prueba de aporte BDG: {e}")
+def test_only_leader_can_withdraw_from_group(new_test_user, idempotency_key):
+    leader = new_test_user()
+    outsider = new_test_user()
+    headers = {"Authorization": f"Bearer {leader['token']}"}
+    outsider_headers = {"Authorization": f"Bearer {outsider['token']}"}
+    central_deposit(leader["user_id"], 100).raise_for_status()
+    group = requests.post(
+        f"{GATEWAY_URL}/groups", headers=headers, json={"name": "Junta de pruebas"}, timeout=15
+    )
+    group.raise_for_status()
+    group_id = group.json()["id"]
+    contribution = requests.post(
+        f"{GATEWAY_URL}/ledger/contribute",
+        headers={**headers, "Idempotency-Key": idempotency_key},
+        json={"group_id": group_id, "amount": 70},
+        timeout=15,
+    )
+    contribution.raise_for_status()
+
+    endpoint = f"{GATEWAY_URL}/groups/{group_id}/leader-withdrawal"
+    forbidden = requests.post(endpoint, headers=outsider_headers, json={"amount": 25}, timeout=15)
+    assert forbidden.status_code == 403, forbidden.text
+    assert get_group_balance(group_id, headers) == pytest.approx(70)
+
+    withdrawal = requests.post(endpoint, headers=headers, json={"amount": 25}, timeout=15)
+    assert withdrawal.status_code == 200, withdrawal.text
+    assert withdrawal.json()["status"] == "COMPLETED"
+    assert get_group_balance(group_id, headers) == pytest.approx(45)
+    assert get_current_balance(headers) == pytest.approx(55)
+
+    group_history = requests.get(
+        f"{GATEWAY_URL}/ledger/transactions/group/{group_id}", headers=headers, timeout=10
+    )
+    group_history.raise_for_status()
+    movement, = (entry for entry in group_history.json() if entry["type"] == "GROUP_WITHDRAWAL")
+    assert movement["amount"] == pytest.approx(25)
+    assert movement["destination_wallet_id"] == str(leader["user_id"])
