@@ -410,30 +410,32 @@ async def request_loan(
 
 
 @app.post("/pay-loan", response_model=schemas.LoanResponse, tags=["BDI Préstamos"])
-async def pay_loan(
+def pay_loan(
     x_user_id: int = Header(..., alias="X-User-ID"),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    payment: schemas.LoanPaymentRequest | None = None,
 ):
-    """
-    Paga la deuda total. Llama al Ledger para descontar el saldo.
-    """
+    """Abona un monto o liquida el saldo pendiente si se omite."""
     user_id = x_user_id
     
     if not LEDGER_SERVICE_URL:
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Falta configuración del Ledger.")
 
-    # 1. Buscar deuda
-    loan = db.query(Loan).filter(Loan.user_id == user_id, Loan.status == LoanStatus.ACTIVE).first()
+    loan = db.query(Loan).filter(
+        Loan.user_id == user_id, Loan.status == LoanStatus.ACTIVE
+    ).with_for_update().first()
     if not loan:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No tienes préstamos activos.")
 
-    amount_to_pay = loan.outstanding_balance # Pagamos todo (105)
+    amount_to_pay = payment.amount if payment and payment.amount is not None else loan.outstanding_balance
+    if amount_to_pay > loan.outstanding_balance:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "El pago excede el saldo pendiente del préstamo.")
 
     try:
         # 2. SAGA: Llamar al Ledger para Cobrar
         # El Ledger llamará a /balance/debit. Si no hay saldo, fallará aquí.
-        async with httpx.AsyncClient() as client:
-            ledger_res = await client.post(
+        with httpx.Client(timeout=15.0) as client:
+            ledger_res = client.post(
                 f"{LEDGER_SERVICE_URL}/loans/payment",
                 json={
                     "user_id": user_id,
@@ -443,9 +445,9 @@ async def pay_loan(
             )
             ledger_res.raise_for_status()
 
-        # 3. Si el cobro pasó, cerramos el préstamo
-        loan.outstanding_balance = Decimal('0.00')
-        loan.status = LoanStatus.PAID
+        loan.outstanding_balance -= amount_to_pay
+        if loan.outstanding_balance == 0:
+            loan.status = LoanStatus.PAID
         db.commit()
         db.refresh(loan)
         update_metrics_from_db(db)
