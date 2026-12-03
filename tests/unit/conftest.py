@@ -52,7 +52,7 @@ def auth_app():
         "auth_service",
         modules={"db": database},
         env={
-            "JWT_SECRET_KEY": "fixture-jwt-secret",
+            "JWT_SECRET_KEY": "fixture-jwt-secret-for-local-tests-only",
             "DECOLECTA_TOKEN": "fixture-reniec-token",
             "DECOLECTA_API_URL": "http://reniec.test/dni",
             "BALANCE_SERVICE_URL": "http://balance.test",

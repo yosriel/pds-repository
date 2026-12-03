@@ -1,0 +1,41 @@
+# Pixel Money
+
+Backend de billetera con FastAPI, MariaDB, Cassandra y un Gateway HTTP.
+
+## Requisitos y arranque
+
+- Docker Engine y Compose v2.24 o superior. La composición usa MariaDB 10.11 y Cassandra 4.1.
+- Python 3.11 para ejecutar Pytest en Linux. Cada servicio tiene sus dependencias fijadas en `requirements.txt`.
+
+```bash
+cp .env.example .env
+docker compose config --quiet
+docker compose build
+docker compose up -d
+curl --fail http://localhost:8080/health
+```
+
+Configura las credenciales en `.env` y genera una clave JWT aleatoria de al menos 32 bytes. El registro requiere una configuración válida de RENIEC. Para transferencias reales a la Central, configura también `CENTRAL_API_URL` y `CENTRAL_WALLET_TOKEN`. Compose toma las variables comunes del archivo raíz. Las opciones adicionales de cada servicio pueden ir en su propio `.env`.
+
+## Pruebas
+
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r tests/requirements.txt
+python -m pytest tests/unit
+python -m pytest tests --ignore=tests/unit
+```
+
+La segunda ejecución usa el Gateway local, MariaDB, Cassandra y el simulador interbancario. Ejecútala sobre datos de prueba, ya que crea cuentas y movimientos.
+
+## Escalado y monitoreo
+
+```bash
+docker compose up -d --scale balance_service=3
+docker compose ps balance_service
+```
+
+Balance, Ledger y Group se alcanzan por el Gateway o por su nombre de servicio en la red interna. Prometheus descubre las réplicas de Balance y Ledger. El watchdog las identifica por las etiquetas de Compose. Si Docker es rootless, apunta `WATCHDOG_DOCKER_SOCKET` a su socket.
+
+Las transferencias P2P requieren una cabecera `Idempotency-Key` con un UUID. La misma solicitud completada devuelve el comprobante previo. Una clave en procesamiento o asociada a otra solicitud devuelve HTTP 409. Los débitos o compensaciones sin confirmación requieren conciliar los registros antes de volver a tramitar la transferencia.
