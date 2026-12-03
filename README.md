@@ -17,6 +17,8 @@ curl --fail http://localhost:8080/health
 
 Configura las credenciales en `.env` y genera una clave JWT aleatoria de al menos 32 bytes. El registro requiere una configuración válida de RENIEC. Para transferencias reales a la Central, configura también `CENTRAL_API_URL` y `CENTRAL_WALLET_TOKEN`. Compose toma las variables comunes del archivo raíz. Las opciones adicionales de cada servicio pueden ir en su propio `.env`.
 
+Para usar Astra DB, monta el paquete de conexión desde fuera del repositorio en modo de solo lectura. Configura `ASTRA_DB_SECURE_BUNDLE_PATH` con la ruta dentro del contenedor y suministra `ASTRA_DB_TOKEN` mediante la configuración privada del servicio Ledger.
+
 ## Pruebas
 
 ```bash
