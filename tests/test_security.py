@@ -4,7 +4,7 @@ de la versión 2 (sesión única y webhook central).
 
 S1 (login con credenciales inválidas -> 401) está en tests/test_auth.py.
 Requiere el sistema levantado (Gateway en localhost:8080, interbank en localhost:8090).
-S4 consulta MariaDB en localhost:3307 con las credenciales de auth_service/.env.
+S4 consulta MariaDB en localhost:3307 con la configuración del entorno de pruebas.
 """
 
 import base64
@@ -57,9 +57,9 @@ def test_s3_jwt_invalido_rechazado():
 def test_s4_contrasena_almacenada_como_hash_bcrypt(user):
     """S4: la contraseña se guarda como hash bcrypt ($2...), nunca en texto plano."""
     pymysql = pytest.importorskip("pymysql")
-    env = dotenv_values("./auth_service/.env")
-    if not env.get("DB_USER") or not env.get("DB_PASS"):
-        pytest.skip("Sin credenciales de base de datos en auth_service/.env")
+    env = {**dotenv_values("./auth_service/.env"), **os.environ}
+    if not all(env.get(name) for name in ("DB_USER", "DB_PASS", "DB_NAME")):
+        pytest.skip("Configura DB_USER, DB_PASS y DB_NAME para verificar el hash almacenado.")
     conn = pymysql.connect(host="127.0.0.1", port=int(os.getenv("DB_PORT_HOST", 3307)),
                            user=env["DB_USER"], password=env["DB_PASS"], database=env["DB_NAME"])
     try:
@@ -70,7 +70,7 @@ def test_s4_contrasena_almacenada_como_hash_bcrypt(user):
         conn.close()
 
     assert hashed != user["password"], "La contraseña está guardada en texto plano"
-    assert hashed.startswith("$2"), f"El hash no tiene formato bcrypt: {hashed[:7]}..."
+    assert hashed.startswith("$2"), "El hash no tiene formato bcrypt."
 
 
 def test_s5_transferencia_interbancaria_sin_api_key_rechazada():
@@ -124,9 +124,9 @@ def test_s8_webhook_central_con_token_falso_rechazado(user):
     assert r.status_code == 401, f"Esperado 401, recibido {r.status_code}. {r.text}"
 
 
-@pytest.mark.xfail(strict=True, reason="INS-18: /bank/stats es una ruta pública del Gateway")
-def test_s9_estadisticas_del_banco_requieren_autenticacion():
-    """S9: las estadísticas internas del banco no deberían ser públicas (defecto conocido)."""
-    r = requests.get(f"{GATEWAY_URL}/bank/stats", timeout=10)
-
-    assert r.status_code == 401
+def test_s9_estadisticas_del_banco_requieren_autenticacion(user):
+    """S9: el Gateway exige una sesión activa para consultar estadísticas."""
+    endpoint = f"{GATEWAY_URL}/bank/stats"
+    assert requests.get(endpoint, timeout=10).status_code == 401
+    authenticated = requests.get(endpoint, headers={"Authorization": f"Bearer {user['token']}"}, timeout=10)
+    assert authenticated.status_code == 200
