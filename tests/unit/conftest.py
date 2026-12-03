@@ -1,10 +1,45 @@
 """Fixtures para pruebas unitarias (caja blanca) de balance_service."""
 
 from decimal import Decimal
+from types import ModuleType
 
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlalchemy.pool import StaticPool
 
 from balance_app import fake_db, test_engine, TestSessionLocal, Account
+from service_apps import load_service
+
+
+@pytest.fixture(scope="session")
+def auth_app():
+    database = ModuleType("db")
+    database.engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
+    database.Base = declarative_base()
+    database.SessionLocal = sessionmaker(bind=database.engine)
+
+    def get_db():
+        with database.SessionLocal() as session:
+            yield session
+
+    database.get_db = get_db
+    app = load_service(
+        "auth_service",
+        modules={"db": database},
+        env={
+            "JWT_SECRET_KEY": "fixture-jwt-secret",
+            "DECOLECTA_TOKEN": "fixture-reniec-token",
+            "DECOLECTA_API_URL": "http://reniec.test/dni",
+            "BALANCE_SERVICE_URL": "http://balance.test",
+            "CENTRAL_API_URL": "",
+            "CENTRAL_WALLET_TOKEN": "",
+        },
+    )
+    yield app
+    database.engine.dispose()
 
 
 @pytest.fixture
