@@ -55,6 +55,8 @@ docker compose --env-file .env.example -p pixel-coverage down
 
 `POST /request-loan` valida el DNI con RENIEC. `POST /pay-loan` admite un abono parcial con `{"amount":"40.50"}` y liquida el saldo pendiente si se omite el monto. La respuesta indica el saldo pendiente y el estado del préstamo.
 
+`DELETE /auth/me` requiere que la billetera tenga saldo cero y ningún préstamo activo.
+
 `POST /groups/{group_id}/leader-withdrawal` permite al líder retirar fondos de la junta. Las respuestas de grupo incluyen `turn_order` con los IDs de los miembros activos en orden de aceptación. Para grupos existentes, el líder y los demás miembros activos figuran primero, ordenados por ID cuando falta el historial de aceptación.
 
 Cuando el líder usa `DELETE /groups/me/leave/{group_id}`, debe tener su saldo liquidado, no tener retiros pendientes y contar con al menos otro miembro activo. El primer miembro restante del turno asume el liderazgo en la misma transacción que retira al líder saliente de la lista. Los demás conservan su orden.

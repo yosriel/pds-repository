@@ -140,6 +140,9 @@ def test_account_deletion_is_transactional(client, loan_user, commit_failure):
         loan = session.query(balance.Loan).one()
         loan.status = balance.LoanStatus.PAID
         session.commit()
+    assert client.delete("/accounts/7").status_code == 400
+    assert Decimal(client.get("/balance/7").json()["balance"]) == Decimal("25.00")
+    assert client.post("/balance/debit", json={"user_id": 7, "amount": 25}).status_code == 200
     commit_failure(TestSessionLocal)
     assert client.delete("/accounts/7").status_code == 500
     assert client.get("/balance/7").status_code == 200

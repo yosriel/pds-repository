@@ -465,10 +465,7 @@ def pay_loan(
 
 @app.delete("/accounts/{user_id}", tags=["Internal"])
 def delete_account_internal(user_id: int, db: Session = Depends(get_db)):
-    """
-    Elimina la cuenta y datos financieros. 
-    BLOQUEA si hay deuda activa.
-    """
+    """Elimina la cuenta financiera cuando el usuario ya liquidó su saldo y sus deudas."""
     logger.info(f"Solicitud de eliminación de cuenta financiera para user_id: {user_id}")
     
     try:
@@ -483,8 +480,10 @@ def delete_account_internal(user_id: int, db: Session = Depends(get_db)):
                 )
 
             db.query(Loan).filter(Loan.user_id == user_id).delete()
-            account = db.query(Account).filter(Account.user_id == user_id).first()
+            account = db.query(Account).filter(Account.user_id == user_id).with_for_update().first()
             if account:
+                if account.balance != 0:
+                    raise HTTPException(status.HTTP_400_BAD_REQUEST, "Liquida el saldo de la cuenta antes de cerrarla.")
                 db.delete(account)
     except HTTPException:
         raise
