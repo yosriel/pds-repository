@@ -4,12 +4,13 @@ import os
 import logging
 import httpx 
 import bcrypt 
+import jwt
 import smtplib
 from email.message import EmailMessage
 from datetime import datetime, timedelta, timezone
 from fastapi import HTTPException, status
 from passlib.context import CryptContext
-from jose import JWTError, jwt
+from jwt import InvalidTokenError
 from dotenv import load_dotenv
 from typing import Dict, Optional
 
@@ -129,7 +130,7 @@ def decode_token(token: str) -> Optional[Dict]:
         else:
             logger.warning("Fallo en decodificación de token: El token ha expirado.")
             return None
-    except JWTError as e:
+    except InvalidTokenError as e:
         logger.warning(f"Fallo en decodificación de token: {e}")
         return None
     except Exception as e: # Captura cualquier otro error inesperado
@@ -204,7 +205,7 @@ def verify_reset_token(token: str):
             return None
         email: str = payload.get("sub")
         return email
-    except JWTError:
+    except InvalidTokenError:
         return None
 
 def send_reset_email(to_email: str, token: str):

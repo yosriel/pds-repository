@@ -6,8 +6,8 @@ FROM python:3.11-slim
 # Directorio de trabajo dentro del contenedor
 WORKDIR /app
 
-# Instala las dependencias necesarias para watchdog.py (docker SDK y requests)
-RUN pip install --no-cache-dir docker requests python-dotenv # Añadido python-dotenv si watchdog.py lo usa
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
 
 # Copia el script del watchdog al directorio de trabajo
 COPY watchdog.py .
