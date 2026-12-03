@@ -265,6 +265,9 @@ def accept_group_invitation(
     invited_user_id = x_user_id
     logger.info(f"Usuario {invited_user_id} intentando aceptar invitación al grupo {group_id}")
 
+    if db.get(models.Group, group_id, with_for_update=True) is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Grupo no encontrado.")
+
     # 1. Buscar la membresía pendiente
     membership = db.query(models.GroupMember).filter(
         models.GroupMember.group_id == group_id,
@@ -282,6 +285,7 @@ def accept_group_invitation(
     # 2. Actualizar el estado a ACTIVO
     try:
         membership.status = models.GroupMemberStatus.ACTIVE
+        db.add(models.GroupTurn(group_id=group_id, user_id=invited_user_id))
         db.commit()
         db.refresh(membership)
         logger.info(f"Usuario {invited_user_id} aceptó exitosamente la invitación al grupo {group_id}.")
@@ -388,7 +392,7 @@ def kick_member(
     logger.info(f"Líder {leader_user_id} intentando eliminar a user {user_id_to_kick} del grupo {group_id}")
 
     # 1. Verificar que quien llama es el líder
-    group = db.query(models.Group).filter(models.Group.id == group_id).first()
+    group = db.get(models.Group, group_id, with_for_update=True)
     if not group:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Grupo no encontrado.")
     if group.leader_user_id != leader_user_id:
@@ -430,32 +434,38 @@ def leave_group(
     x_user_id: int = Header(..., alias="X-User-ID"), # ID del Miembro
     db: Session = Depends(get_db)
 ):
-    """
-    Permite a un miembro (X-User-ID) salirse de un grupo.
-    RESTRICCIÓN: No puede salirse si es el líder o si tiene deuda.
-    """
+    """Permite salir y transfiere el liderazgo al siguiente miembro activo."""
     member_user_id = x_user_id
     logger.info(f"Miembro {member_user_id} intentando salirse del grupo {group_id}")
 
     # 1. Encontrar la membresía
-    membership = db.query(models.GroupMember).filter(
-        models.GroupMember.group_id == group_id,
-        models.GroupMember.user_id == member_user_id
-    ).first()
+    group = db.get(models.Group, group_id, with_for_update=True)
+    if group is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Grupo no encontrado.")
+    membership = db.get(models.GroupMember, (group_id, member_user_id), with_for_update=True)
 
     if not membership:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No eres miembro de este grupo.")
 
-    # 2. Restricción: El líder no puede "salirse"
-    if membership.role == models.GroupRole.LEADER:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "El líder no puede abandonar el grupo. Debe eliminarlo.")
-
-    # 3. ¡¡LA RESTRICCIÓN DE LA JUNTA!!
     if membership.internal_balance < Decimal('0.00'):
         logger.warning(f"Miembro {member_user_id} no puede salirse del grupo {group_id}, tiene deuda.")
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"No puedes salir del grupo: tu saldo interno es negativo (debes: {membership.internal_balance}).")
 
-    # 4. Todo en orden, salirse del grupo
+    if group.leader_user_id == member_user_id:
+        if membership.internal_balance != 0:
+            raise HTTPException(status.HTTP_409_CONFLICT, "Liquida tu saldo en la junta antes de salir.")
+        pending = db.query(models.WithdrawalRequest.id).filter_by(
+            group_id=group_id, member_user_id=member_user_id, status=models.WithdrawalRequestStatus.PENDING
+        ).first()
+        if pending:
+            raise HTTPException(status.HTTP_409_CONFLICT, "Resuelve tus solicitudes de retiro pendientes antes de salir.")
+        successor_id = next((user_id for user_id in group.turn_order if user_id != member_user_id), None)
+        if successor_id is None:
+            raise HTTPException(status.HTTP_409_CONFLICT, "La junta necesita otro miembro activo para transferir el liderazgo.")
+        successor = db.get(models.GroupMember, (group_id, successor_id), with_for_update=True)
+        successor.role = models.GroupRole.LEADER
+        group.leader_user_id = successor_id
+
     try:
         db.delete(membership)
         db.commit()
@@ -483,12 +493,9 @@ def delete_group(
     logger.info(f"Líder {leader_user_id} intentando ELIMINAR el grupo {group_id}")
 
     # 1. Verificar que quien llama es el líder
-    group = db.query(models.Group).options(joinedload(models.Group.members)).filter(
-        models.Group.id == group_id,
-        models.Group.leader_user_id == leader_user_id
-    ).first()
+    group = db.get(models.Group, group_id, with_for_update=True)
 
-    if not group:
+    if group is None or group.leader_user_id != leader_user_id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Grupo no encontrado o no eres el líder.")
 
     # 2. ¡REGLA DE DEUDA! Verificar saldos internos
@@ -518,8 +525,6 @@ def delete_group(
 
     # 4. ¡Todo en orden! Eliminar
     try:
-        # group.members ya fue cargado por el 'joinedload' al inicio de la función
-
         # a. Eliminar todas las membresías (la forma correcta)
         for member in group.members:
             db.delete(member)
@@ -593,8 +598,7 @@ def invite_member(
     if user_id_to_invite == leader_user_id:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "No puedes invitarte a ti mismo a tu propio grupo.")
 
-    # --- Lógica Antigua (Ahora funciona con el user_id que encontramos) ---
-    group = db.query(models.Group).filter(models.Group.id == group_id).first()
+    group = db.get(models.Group, group_id, with_for_update=True)
     if not group:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"Grupo con id {group_id} no encontrado.")
 
@@ -887,11 +891,8 @@ def leader_execute_withdrawal(
     logger.info(f"Líder {leader_user_id} ejecutando retiro directo de {req.amount} del grupo {group_id}")
 
     # 1. Verificar que quien llama es el líder
-    group = db.query(models.Group).filter(
-        models.Group.id == group_id,
-        models.Group.leader_user_id == leader_user_id
-    ).first()
-    if not group:
+    group = db.get(models.Group, group_id, with_for_update=True)
+    if group is None or group.leader_user_id != leader_user_id:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Grupo no encontrado o no eres el líder.")
 
     # (¡No necesitamos buscar una solicitud pendiente!)

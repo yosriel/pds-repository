@@ -46,6 +46,7 @@ class GroupResponse(BaseModel):
     leader_user_id: int
     created_at: datetime 
     members: List[GroupMemberResponse] = []
+    turn_order: list[int] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
 

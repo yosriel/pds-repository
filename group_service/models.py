@@ -1,7 +1,7 @@
 """Define los modelos de las tablas 'groups' y 'group_members' usando SQLAlchemy ORM."""
 
 import enum
-from sqlalchemy import Column, Integer, String, ForeignKey, Enum as SQLEnum , DateTime, func, Numeric
+from sqlalchemy import Column, Integer, String, ForeignKey, ForeignKeyConstraint, UniqueConstraint, Enum as SQLEnum, DateTime, func, Numeric
 from sqlalchemy.orm import relationship
 from decimal import Decimal
 # Importación absoluta desde el módulo db.py del mismo directorio
@@ -30,6 +30,15 @@ class Group(Base):
     # Permite acceder a group.members para obtener la lista de miembros.
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     members = relationship("GroupMember", back_populates="group")
+    turns = relationship("GroupTurn", order_by="GroupTurn.id", cascade="all, delete-orphan", passive_deletes=True)
+
+    @property
+    def turn_order(self) -> list[int]:
+        active = {member.user_id for member in self.members if member.status == GroupMemberStatus.ACTIVE}
+        recorded = [turn.user_id for turn in self.turns if turn.user_id in active]
+        # Los miembros previos a la creación de la tabla conservan prioridad.
+        legacy = sorted(active.difference(recorded), key=lambda user_id: (user_id != self.leader_user_id, user_id))
+        return legacy + recorded
 
 # Reemplaza la clase GroupMember con esto:
 class GroupMemberStatus(str, enum.Enum):
@@ -67,6 +76,20 @@ class GroupMember(Base):
     internal_balance = Column(Numeric(10, 2), nullable=False, default=Decimal('0.00'))
 
     group = relationship("Group", back_populates="members")
+
+
+class GroupTurn(Base):
+    """Registra el orden de ingreso de miembros activos en la junta."""
+
+    __tablename__ = "group_turns"
+    __table_args__ = (
+        ForeignKeyConstraint(["group_id", "user_id"], ["group_members.group_id", "group_members.user_id"], ondelete="CASCADE"),
+        UniqueConstraint("group_id", "user_id"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    group_id = Column(Integer, ForeignKey("groups.id", ondelete="CASCADE"), nullable=False)
+    user_id = Column(Integer, nullable=False)
 
 
 # ... (después de la clase GroupMember) ...
