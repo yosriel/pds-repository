@@ -195,6 +195,16 @@ def release_idempotency(session: Session, key: uuid.UUID, tx_id: uuid.UUID) -> N
         logger.exception("No se pudo liberar la reserva de la transacción %s", tx_id)
 
 
+async def compensate_debit(client: httpx.AsyncClient, balance_update: dict, tx_id: uuid.UUID) -> bool:
+    try:
+        refund = await client.post(f"{BALANCE_SERVICE_URL}/balance/credit", json=balance_update)
+        refund.raise_for_status()
+    except httpx.HTTPError:
+        logger.exception("Compensación sin confirmar para la transacción %s", tx_id)
+        return False
+    return True
+
+
 # --- Endpoints de la API ---
 
 @app.post("/deposit", response_model=schemas.Transaction, status_code=status.HTTP_201_CREATED, tags=["Transactions"])
@@ -288,15 +298,26 @@ async def transfer(
     if req.to_bank.upper() != "HAPPY_MONEY":
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Banco de destino '{req.to_bank}' no soportado")
 
-    existing_tx_id = check_idempotency(db, idempotency_key)
-    if existing_tx_id:
-        logger.info(f"Transferencia duplicada detectada (Key: {idempotency_key}). Devolviendo tx: {existing_tx_id}")
-        tx_data = await get_transaction_by_id(db, existing_tx_id)
-        if tx_data and tx_data["user_id"] == req.user_id and tx_data["type"] == "TRANSFER":
+    try:
+        key = uuid.UUID(idempotency_key)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Idempotency-Key debe ser un UUID.") from exc
+    tx_id = uuid.uuid4()
+    reservation = reserve_idempotency(db, key, tx_id)
+    if not reservation.was_applied:
+        existing_tx_id = reservation.one()["transaction_id"]
+        tx_data = await get_transaction_by_id(db, existing_tx_id) if existing_tx_id else None
+        if (
+            tx_data
+            and tx_data["user_id"] == req.user_id
+            and tx_data["type"] == "TRANSFER"
+            and tx_data["status"] == "COMPLETED"
+            and tx_data["destination_wallet_id"] == req.destination_phone_number
+            and Decimal(str(tx_data["amount"])) == Decimal(str(req.amount))
+        ):
             return schemas.Transaction(**tx_data)
         raise HTTPException(status.HTTP_409_CONFLICT, "La clave ya está reservada para otra operación.")
 
-    tx_id = uuid.uuid4()
     now = datetime.now(timezone.utc)
     
     metadata = {"to_bank": req.to_bank, "destination_phone_number": req.destination_phone_number}
@@ -328,23 +349,22 @@ async def transfer(
         db.execute(batch)
 
     except Exception as e:
+        release_idempotency(db, key, tx_id)
         logger.error(f"Error al insertar BATCH PENDING (transfer) {tx_id}: {e}", exc_info=True)
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Error al registrar la transacción inicial")
 
+    debit_confirmed = False
+    status_error = None
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
-            # 1. Verificar Fondos en BDI origen
-            logger.debug(f"Tx {tx_id}: Verificando fondos para user_id {req.user_id}")
-            check_res = await client.post(
-                f"{BALANCE_SERVICE_URL}/balance/check",
-                json={"user_id": req.user_id, "amount": req.amount}
+            balance_update = {"user_id": req.user_id, "amount": req.amount}
+            debit_res = await client.post(
+                f"{BALANCE_SERVICE_URL}/balance/debit",
+                json=balance_update,
             )
-            # ¡Si esto falla (400), saltará al 'except HTTPStatusError'
-            check_res.raise_for_status() 
-            logger.debug(f"Tx {tx_id}: Fondos verificados.")
+            debit_res.raise_for_status()
+            debit_confirmed = True
 
-            # 2. Llamar al Servicio Interbancario (Happy Money)
-            logger.debug(f"Tx {tx_id}: Llamando a Interbank Service...")
             interbank_payload = {
                 "origin_bank": "PIXEL_MONEY",
                 "origin_account_id": str(req.user_id),
@@ -355,82 +375,66 @@ async def transfer(
                 "transaction_id": str(tx_id),
                 "description": "Transferencia desde Pixel Money"
             }
-            interbank_headers = {"X-API-KEY": INTERBANK_API_KEY}
-
-            response_bank_b = await client.post(
-                f"{INTERBANK_SERVICE_URL}/interbank/transfers",
-                json=interbank_payload,
-                headers=interbank_headers
-            )
-
-            # ¡Si el banco externo falla, raise_for_status() también saltará!
-            response_bank_b.raise_for_status() 
+            try:
+                response_bank_b = await client.post(
+                    f"{INTERBANK_SERVICE_URL}/interbank/transfers",
+                    json=interbank_payload,
+                    headers={"X-API-KEY": INTERBANK_API_KEY},
+                )
+                response_bank_b.raise_for_status()
+            except (httpx.HTTPStatusError, httpx.ConnectError, httpx.ConnectTimeout):
+                if await compensate_debit(client, balance_update, tx_id):
+                    status_final = "COMPENSATED"
+                else:
+                    status_final = "PENDING_COMPENSATION"
+                raise
 
             bank_b_response = response_bank_b.json()
-            remote_tx_id = bank_b_response.get("remote_transaction_id")
-            metadata["remote_tx_id"] = remote_tx_id
-            logger.info(f"Banco externo aceptó tx {tx_id}. ID remoto: {remote_tx_id}")
-
-            # 3. Debitar Saldo en BDI origen (Paso final)
-            logger.debug(f"Tx {tx_id}: Debitando saldo de user_id {req.user_id}")
-            debit_res = await client.post(
-                f"{BALANCE_SERVICE_URL}/balance/debit",
-                json={"user_id": req.user_id, "amount": req.amount}
-            )
-            debit_res.raise_for_status() # Si el débito falla, saltará
-
-            # 4. Todo OK
+            metadata["remote_tx_id"] = bank_b_response["remote_transaction_id"]
             status_final = "COMPLETED"
 
-    # --- INICIO DEL BLOQUE CORREGIDO ---
     except httpx.HTTPStatusError as e:
-        
         status_code = e.response.status_code
         try:
             detail = e.response.json().get("detail", "Error desconocido del servicio interno.")
-        except json.JSONDecodeError:
-            detail = e.response.text
+        except (ValueError, AttributeError):
+            detail = "Respuesta no válida del servicio interno."
+        if not debit_confirmed:
+            status_final = {400: "FAILED_FUNDS", 404: "FAILED_ACCOUNT"}.get(status_code, "PENDING_CONFIRMATION")
+        status_error = HTTPException(status_code=status_code, detail=detail)
 
-        if status_code == 400: status_final = "FAILED_FUNDS" # Asumimos que 400 es Fondos Insuficientes
-        elif status_code == 404: status_final = "FAILED_ACCOUNT"
-        else: status_final = f"FAILED_HTTP_{status_code}" # Otro error (ej. 401 de API Key)
+    except (httpx.RequestError, ValueError, KeyError, TypeError):
+        if status_final == "PENDING":
+            status_final = "PENDING_CONFIRMATION"
+        logger.exception("Transferencia interbancaria %s en estado %s", tx_id, status_final)
+        status_error = HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Transferencia interbancaria sin confirmar.")
 
-        logger.warning(f"Transferencia {status_final} para tx {tx_id}: {detail}")
-        db.execute(f"UPDATE {KEYSPACE}.transactions SET status = %s, metadata = %s, updated_at = %s WHERE id = %s",
-                (status_final, json.dumps(metadata), datetime.now(timezone.utc), tx_id))
-        # Re-lanzamos la excepción para que el cliente reciba el código y detalle correctos
-        raise HTTPException(status_code=status_code, detail=detail)
+    if status_final == "PENDING_COMPENSATION":
+        status_error = HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "La compensación está pendiente.")
 
-    except httpx.RequestError as e: # Error de Red (timeout, servicio caído)
-        status_final = "FAILED_NETWORK"
-        db.execute(f"UPDATE {KEYSPACE}.transactions SET status = %s, metadata = %s, updated_at = %s WHERE id = %s",
-                (status_final, json.dumps(metadata), datetime.now(timezone.utc), tx_id))
-        logger.error(f"Fallo de red en tx {tx_id} (transferencia): {e}", exc_info=True)
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, f"Error de red al contactar servicios: {e}")
+    try:
+        updated = datetime.now(timezone.utc)
+        values = (status_final, json.dumps(metadata), updated)
+        batch = BatchStatement()
+        batch.add(
+            f"UPDATE {KEYSPACE}.transactions SET status = %s, metadata = %s, updated_at = %s WHERE id = %s",
+            (*values, tx_id),
+        )
+        batch.add(
+            f"UPDATE {KEYSPACE}.transactions_by_user SET status = %s, metadata = %s, updated_at = %s "
+            "WHERE user_id = %s AND created_at = %s AND id = %s",
+            (*values, req.user_id, now, tx_id),
+        )
+        db.execute(batch)
+    except Exception as exc:
+        logger.exception("No se pudo registrar el estado %s para la transferencia %s", status_final, tx_id)
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "No se pudo registrar el estado de la transferencia.") from exc
 
-    except Exception as e: # Bug nuestro
-        status_final = "FAILED_UNKNOWN"
-        db.execute(f"UPDATE {KEYSPACE}.transactions SET status = %s, metadata = %s, updated_at = %s WHERE id = %s",
-                (status_final, json.dumps(metadata), datetime.now(timezone.utc), tx_id))
-        logger.error(f"Error inesperado en tx {tx_id} (transferencia): {e}", exc_info=True)
-        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Error interno inesperado procesando la transferencia")
-    
-
-    # Si todo fue exitoso
-    if status_final == "COMPLETED":
-        try:
-            idempotency_uuid = uuid.UUID(idempotency_key)
-            reserve_idempotency(db, idempotency_uuid, tx_id)
-            db.execute(f"UPDATE {KEYSPACE}.transactions SET status = %s, metadata = %s, updated_at = %s WHERE id = %s",
-                       (status_final, json.dumps(metadata), datetime.now(timezone.utc), tx_id))
-            LEDGER_P2P_TRANSFERS_TOTAL.inc() # Incrementamos métrica
-            logger.info(f"Transferencia {status_final} para user_id {req.user_id}, tx_id {tx_id}")
-        except Exception as final_e:
-             status_final = "PENDING_CONFIRMATION"
-             db.execute(f"UPDATE {KEYSPACE}.transactions SET status = %s, metadata = %s, updated_at = %s WHERE id = %s",
-                   (status_final, json.dumps(metadata), datetime.now(timezone.utc), tx_id))
-             logger.critical(f"¡FALLO CRÍTICO post-débito en tx {tx_id}! Estado: {status_final}. Error: {final_e}. Requiere reconciliación.")
-
+    if status_final in ("FAILED_FUNDS", "FAILED_ACCOUNT", "COMPENSATED"):
+        release_idempotency(db, key, tx_id)
+    if status_error:
+        raise status_error
+    LEDGER_P2P_TRANSFERS_TOTAL.inc()
     tx_data = await get_transaction_by_id(db, tx_id)
     if not tx_data: raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "No se pudo recuperar la transacción final")
     return schemas.Transaction(**tx_data)
@@ -964,100 +968,66 @@ async def send_money_central(
         "description": req.description
     }
 
+    balance_update = {"user_id": user_id, "amount": req.amount}
+    status_final = "COMPLETED"
+    failure = None
     async with httpx.AsyncClient(timeout=15.0) as client:
-        # --- PASO 1: Debitar Usuario Local (Balance Service) ---
         try:
-            debit_res = await client.post(
-                f"{BALANCE_SERVICE_URL}/balance/debit",
-                json={"user_id": user_id, "amount": req.amount}
-            )
-            debit_res.raise_for_status()
-        except httpx.HTTPStatusError as e:
-            # 400 = Fondos insuficientes
-            detail = e.response.json().get("detail", "Error de débito") if e.response.content else "Error de débito"
-            raise HTTPException(status_code=e.response.status_code, detail=detail)
-        except Exception:
-            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Error interno de saldo")
-
-        # --- PASO 2: Llamar a API Central ---
-        try:
-            # 2a. Obtener teléfono del remitente
             auth_res = await client.get(f"{AUTH_SERVICE_URL}/users/{user_id}")
             auth_res.raise_for_status()
             sender_phone = auth_res.json().get("phone_number")
+        except (httpx.HTTPError, ValueError, AttributeError) as exc:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "No se pudo consultar al remitente.") from exc
+        if not sender_phone:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Usuario sin teléfono registrado.")
 
-            if not sender_phone:
-                 raise Exception("Usuario sin teléfono registrado")
-
-            # 2b. Payload ajustado al Nuevo Contrato
-            central_payload = {
-                "fromIdentifier": sender_phone,
-                "toIdentifier": req.destination_phone_number,
-                "toAppName": req.to_bank, 
-                "amount": req.amount,
-                "externalTransactionId": str(tx_id),
-                "description": req.description or "Transferencia Pixel Money"
-            }
-            logger.info(f"Enviando a Central: {central_payload}")
-
-            # 2c. Headers
-            central_headers = {
-                "x-wallet-token": CENTRAL_WALLET_TOKEN, 
-                "Authorization": auth_token,            
-                "Content-Type": "application/json"
-            }
-
-            logger.info(f"Enviando a Central: {central_payload}")
-            
-            # 2d. POST a /sendTransfer (Nueva URL)
-            central_res = await client.post(
-                f"{CENTRAL_API_URL}/sendTransfer", 
-                json=central_payload,
-                headers=central_headers
-            )
-
-            # Validar éxito
-            # Aceptamos 200 o 201 como éxito
-            if central_res.status_code in [200, 201]:
-                central_data = central_res.json()
-                
-                # Validar campo 'success' explícitamente
-                if not central_data.get("success"):
-                     raise Exception(f"API Central respondió 200 pero success=false: {central_data}")
-
-                # Como 'data' viene vacía {}, no podemos guardar un ID externo.
-                # Usamos nuestro propio ID como referencia.
-                metadata["central_tx_id"] = "N/A (Ver externalTransactionId)"
-                logger.info(f"Transferencia Central exitosa. Ref: {tx_id}")
-            else:
-                # Error HTTP (400, 404, 500)
-                error_msg = central_res.text
-                try:
-                    error_msg = central_res.json().get("message", error_msg)
-                except: pass
-                raise Exception(f"API Central Error ({central_res.status_code}): {error_msg}")
-
-        except Exception as e:
-            logger.error(f"Fallo Central: {e}. Revirtiendo...")
-            
-            # --- REVERSIÓN (Compensación) ---
+        try:
+            debit_res = await client.post(f"{BALANCE_SERVICE_URL}/balance/debit", json=balance_update)
+            debit_res.raise_for_status()
+        except httpx.HTTPStatusError as exc:
             try:
-                await client.post(
-                    f"{BALANCE_SERVICE_URL}/balance/credit",
-                    json={"user_id": user_id, "amount": req.amount}
-                )
-                logger.info(f"Reversión exitosa para user {user_id}")
-            except Exception as rev_e:
-                logger.critical(f"FALLO REVERSIÓN CRÍTICO: {rev_e}")
-            
-            # Mensaje limpio al usuario
-            detail_msg = str(e) if "API Central Error" in str(e) else "Error de comunicación con el banco destino."
-            raise HTTPException(status.HTTP_502_BAD_GATEWAY, detail=detail_msg)
+                detail = exc.response.json().get("detail", "Error de débito.")
+            except (ValueError, AttributeError):
+                detail = "Error de débito."
+            raise HTTPException(exc.response.status_code, detail) from exc
+        except httpx.RequestError as exc:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "No se pudo confirmar el débito.") from exc
 
-    # --- PASO 3: Registrar en Cassandra ---
+        central_payload = {
+            "fromIdentifier": sender_phone,
+            "toIdentifier": req.destination_phone_number,
+            "toAppName": req.to_bank,
+            "amount": req.amount,
+            "externalTransactionId": str(tx_id),
+            "description": req.description or "Transferencia Pixel Money",
+        }
+        try:
+            central_res = await client.post(
+                f"{CENTRAL_API_URL}/sendTransfer",
+                json=central_payload,
+                headers={"x-wallet-token": CENTRAL_WALLET_TOKEN, "Authorization": auth_token},
+            )
+            central_res.raise_for_status()
+            central_success = central_res.json().get("success")
+        except (httpx.HTTPStatusError, httpx.ConnectError, httpx.ConnectTimeout):
+            central_success = False
+        except (httpx.RequestError, ValueError, AttributeError):
+            central_success = None
+
+        if central_success is False:
+            if await compensate_debit(client, balance_update, tx_id):
+                status_final = "COMPENSATED"
+                failure = HTTPException(status.HTTP_502_BAD_GATEWAY, "Transferencia rechazada. Débito revertido.")
+            else:
+                status_final = "PENDING_COMPENSATION"
+                failure = HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "La compensación está pendiente.")
+        elif central_success is not True:
+            status_final = "PENDING_CONFIRMATION"
+            failure = HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Transferencia central sin confirmar.")
+        metadata["central_tx_id"] = str(tx_id)
+
     try:
         decimal_amount = Decimal(str(req.amount))
-        status_final = "COMPLETED"
         metadata_json = json.dumps(metadata)
         
         batch = BatchStatement()
@@ -1068,10 +1038,13 @@ async def send_money_central(
         batch.add(q_user, (user_id, now, tx_id, str(user_id), req.to_bank, decimal_amount, currency, status_final, now, metadata_json))
 
         db.execute(batch)
-        TRANSFER_COUNT.inc()
+    except Exception as exc:
+        logger.exception("No se pudo registrar el estado %s para la transferencia central %s", status_final, tx_id)
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "No se pudo registrar el estado de la transferencia.") from exc
 
-    except Exception as e:
-        logger.error(f"Error guardando historial outbound: {e}")
+    if failure:
+        raise failure
+    TRANSFER_COUNT.inc()
 
     return {
         "status": "COMPLETED", 
