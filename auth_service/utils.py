@@ -12,7 +12,6 @@ from passlib.context import CryptContext
 from jose import JWTError, jwt
 from dotenv import load_dotenv
 from typing import Dict, Optional
-from db import get_db
 
 # Carga variables de entorno desde .env
 load_dotenv()
@@ -26,11 +25,9 @@ SMTP_USER = os.getenv("SMTP_USER")
 SMTP_PASSWORD = os.getenv("SMTP_PASSWORD")
 
 # --- Configuración de Seguridad ---
-SECRET_KEY = os.getenv("JWT_SECRET_KEY")
-if not SECRET_KEY:
-    logger.warning("JWT_SECRET_KEY no está definida en las variables de entorno. Usando clave insegura por defecto para desarrollo.")
-    
-    SECRET_KEY = "clave_secreta_insegura_por_defecto_cambiar_urgentemente" 
+SECRET_KEY = os.getenv("JWT_SECRET_KEY", "")
+if not SECRET_KEY.strip():
+    raise RuntimeError("JWT_SECRET_KEY debe configurarse para iniciar auth_service.")
 
 ALGORITHM = "HS256"
 
