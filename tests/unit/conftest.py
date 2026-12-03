@@ -24,6 +24,17 @@ def gateway_app():
 
 
 @pytest.fixture(scope="session")
+def ledger_app():
+    return load_service("ledger_service", env={
+        "AUTH_SERVICE_URL": "http://auth.test",
+        "BALANCE_SERVICE_URL": "http://balance.test",
+        "INTERBANK_SERVICE_URL": "http://interbank.test",
+        "INTERBANK_API_KEY": "fixture-interbank-token",
+        "CASSANDRA_HOST": "cassandra.test",
+    })
+
+
+@pytest.fixture(scope="session")
 def auth_app():
     database = ModuleType("db")
     database.engine = create_engine(
