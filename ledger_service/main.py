@@ -8,7 +8,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List
 from collections import defaultdict
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from fastapi import FastAPI, Depends, HTTPException, status, Header, Request, Response
 from cassandra.cluster import Session
@@ -41,6 +41,16 @@ KEYSPACE = cassandra_db.KEYSPACE
 CENTRAL_API_URL = os.getenv("CENTRAL_API_URL")
 CENTRAL_WALLET_TOKEN = os.getenv("CENTRAL_WALLET_TOKEN")
 APP_NAME = os.getenv("APP_NAME", "PIXEL MONEY")
+try:
+    CENTRAL_TRANSFER_FEE = Decimal(os.getenv("CENTRAL_TRANSFER_FEE", "0.00"))
+    if (
+        not CENTRAL_TRANSFER_FEE.is_finite()
+        or not Decimal("0.00") <= CENTRAL_TRANSFER_FEE <= Decimal("99999999.99")
+        or CENTRAL_TRANSFER_FEE != CENTRAL_TRANSFER_FEE.quantize(Decimal("0.01"))
+    ):
+        raise ValueError
+except (InvalidOperation, ValueError) as exc:
+    raise RuntimeError("CENTRAL_TRANSFER_FEE debe ser un importe no negativo en soles con dos decimales.") from exc
 
 # Configura logger (si no se hizo arriba)
 if 'logger' not in locals():
@@ -619,7 +629,7 @@ async def get_daily_balance(
     thirty_days_ago = now - timedelta(days=30)
 
     query = SimpleStatement(f"""
-        SELECT created_at, type, amount
+        SELECT created_at, type, amount, status
         FROM {KEYSPACE}.transactions_by_user
         WHERE user_id = %s
         AND created_at >= %s
@@ -643,6 +653,8 @@ async def get_daily_balance(
             if tx_type in ["DEPOSIT", "P2P_RECEIVED", "CONTRIBUTION_RECEIVED", "GROUP_WITHDRAWAL"]:
                 running_balance += tx_amount
             elif tx_type in ["P2P_SENT", "CONTRIBUTION_SENT", "TRANSFER"]:
+                running_balance -= tx_amount
+            elif tx_type in ("TRANSFER_SENT", "TRANSFER_FEE") and r["status"] == "COMPLETED":
                 running_balance -= tx_amount
             daily_balance[tx_date] = running_balance
 
@@ -938,11 +950,27 @@ async def process_central_deposit(payload: dict, db: Session = Depends(get_db)):
         "localTransactionId": str(tx_id)
     }
 
+def central_quote(amount: Decimal, fee: Decimal) -> dict:
+    return {
+        "amount": f"{amount:.2f}",
+        "fee": f"{fee:.2f}",
+        "total_debit": f"{amount + fee:.2f}",
+        "currency": "PEN",
+    }
+
+
+@app.post("/transfers/outbound-central/quote", tags=["Central API"])
+def quote_central_transfer(req: schemas.CentralTransferQuote):
+    fee = Decimal("0.00") if req.to_bank == APP_NAME else CENTRAL_TRANSFER_FEE
+    return central_quote(req.amount, fee)
+
+
 @app.post("/transfers/outbound-central", status_code=201, tags=["Central API"])
 async def send_money_central(
-    req: schemas.TransferRequest, 
+    req: schemas.CentralTransferRequest,
     user_id: int = Header(..., alias="X-User-ID"),
     auth_token: str = Header(..., alias="Authorization"),
+    idempotency_key: str | None = Header(None),
     db: Session = Depends(get_db)
 ):
     """
@@ -957,18 +985,56 @@ async def send_money_central(
         logger.critical("Configuración Central incompleta.")
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Servicio no disponible")
 
+    fee = CENTRAL_TRANSFER_FEE
+    if fee and not idempotency_key:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Las transferencias con comisión requieren Idempotency-Key.")
     tx_id = uuid.uuid4()
+    key = None
+    if idempotency_key:
+        try:
+            key = uuid.UUID(idempotency_key)
+        except ValueError as exc:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Idempotency-Key debe ser un UUID.") from exc
+        reservation = reserve_idempotency(db, key, tx_id)
+        if not reservation.was_applied:
+            existing_tx_id = reservation.one()["transaction_id"]
+            stored = await get_transaction_by_id(db, existing_tx_id) if existing_tx_id else None
+            if (
+                stored
+                and stored["user_id"] == user_id
+                and stored["type"] == "TRANSFER_SENT"
+                and stored["status"] == "COMPLETED"
+                and stored["destination_wallet_id"] == req.to_bank
+                and stored["amount"] == req.amount
+            ):
+                stored_details = json.loads(stored["metadata"] or "{}")
+                old_fee = Decimal(stored_details.get("fee", "0.00"))
+                if stored_details.get("destination") == req.destination_phone_number and (
+                    req.expected_fee if req.expected_fee is not None else Decimal("0.00")
+                ) == old_fee:
+                    return {
+                        **central_quote(req.amount, old_fee),
+                        "status": "COMPLETED",
+                        "transaction_id": str(existing_tx_id),
+                        "message": "Transferencia enviada exitosamente",
+                    }
+            raise HTTPException(status.HTTP_409_CONFLICT, "La clave ya está reservada para una transferencia.")
+
+    quote = central_quote(req.amount, fee)
+    if (req.expected_fee if req.expected_fee is not None else Decimal("0.00")) != fee:
+        if key is not None:
+            release_idempotency(db, key, tx_id)
+        raise HTTPException(status.HTTP_409_CONFLICT, detail={"message": "Confirma la comisión vigente.", **quote})
+
     now = datetime.now(timezone.utc)
-    currency = "PEN"
-    
-    # Metadatos iniciales
     metadata = {
-        "to_app": req.to_bank, 
+        **quote,
+        "to_app": req.to_bank,
         "destination": req.destination_phone_number,
-        "description": req.description
+        "description": req.description,
     }
 
-    balance_update = {"user_id": user_id, "amount": req.amount}
+    balance_update = {"user_id": user_id, "amount": float(req.amount + fee)}
     status_final = "COMPLETED"
     failure = None
     async with httpx.AsyncClient(timeout=15.0) as client:
@@ -977,14 +1043,20 @@ async def send_money_central(
             auth_res.raise_for_status()
             sender_phone = auth_res.json().get("phone_number")
         except (httpx.HTTPError, ValueError, AttributeError) as exc:
+            if key is not None:
+                release_idempotency(db, key, tx_id)
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "No se pudo consultar al remitente.") from exc
         if not sender_phone:
+            if key is not None:
+                release_idempotency(db, key, tx_id)
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Usuario sin teléfono registrado.")
 
         try:
             debit_res = await client.post(f"{BALANCE_SERVICE_URL}/balance/debit", json=balance_update)
             debit_res.raise_for_status()
         except httpx.HTTPStatusError as exc:
+            if key is not None and exc.response.status_code in (400, 404, 422):
+                release_idempotency(db, key, tx_id)
             try:
                 detail = exc.response.json().get("detail", "Error de débito.")
             except (ValueError, AttributeError):
@@ -997,7 +1069,7 @@ async def send_money_central(
             "fromIdentifier": sender_phone,
             "toIdentifier": req.destination_phone_number,
             "toAppName": req.to_bank,
-            "amount": req.amount,
+            "amount": float(req.amount),
             "externalTransactionId": str(tx_id),
             "description": req.description or "Transferencia Pixel Money",
         }
@@ -1009,7 +1081,10 @@ async def send_money_central(
             )
             central_res.raise_for_status()
             central_success = central_res.json().get("success")
-        except (httpx.HTTPStatusError, httpx.ConnectError, httpx.ConnectTimeout):
+        except httpx.HTTPStatusError as exc:
+            response_code = exc.response.status_code
+            central_success = False if 400 <= response_code < 500 and response_code != 408 else None
+        except (httpx.ConnectError, httpx.ConnectTimeout):
             central_success = False
         except (httpx.RequestError, ValueError, AttributeError):
             central_success = None
@@ -1027,26 +1102,39 @@ async def send_money_central(
         metadata["central_tx_id"] = str(tx_id)
 
     try:
-        decimal_amount = Decimal(str(req.amount))
-        metadata_json = json.dumps(metadata)
-        
         batch = BatchStatement()
-        q_id = SimpleStatement(f"INSERT INTO {KEYSPACE}.transactions (id, user_id, source_wallet_type, source_wallet_id, destination_wallet_type, destination_wallet_id, type, amount, currency, status, created_at, updated_at, metadata) VALUES (%s, %s, 'BDI', %s, 'CENTRAL_API', %s, 'TRANSFER_SENT', %s, %s, %s, %s, %s, %s)")
-        q_user = SimpleStatement(f"INSERT INTO {KEYSPACE}.transactions_by_user (user_id, created_at, id, source_wallet_type, source_wallet_id, destination_wallet_type, destination_wallet_id, type, amount, currency, status, updated_at, metadata) VALUES (%s, %s, %s, 'BDI', %s, 'CENTRAL_API', %s, 'TRANSFER_SENT', %s, %s, %s, %s, %s)")
-
-        batch.add(q_id, (tx_id, user_id, str(user_id), req.to_bank, decimal_amount, currency, status_final, now, now, metadata_json))
-        batch.add(q_user, (user_id, now, tx_id, str(user_id), req.to_bank, decimal_amount, currency, status_final, now, metadata_json))
-
+        q_id = SimpleStatement(f"""
+            INSERT INTO {KEYSPACE}.transactions (
+                id, user_id, created_at, source_wallet_type, source_wallet_id, destination_wallet_type,
+                destination_wallet_id, type, amount, currency, status, updated_at, metadata
+            ) VALUES (%s, %s, %s, 'BDI', %s, %s, %s, %s, %s, 'PEN', %s, %s, %s)
+        """)
+        q_user = SimpleStatement(f"""
+            INSERT INTO {KEYSPACE}.transactions_by_user (
+                user_id, created_at, id, source_wallet_type, source_wallet_id, destination_wallet_type,
+                destination_wallet_id, type, amount, currency, status, updated_at, metadata
+            ) VALUES (%s, %s, %s, 'BDI', %s, %s, %s, %s, %s, 'PEN', %s, %s, %s)
+        """)
+        entries = [(tx_id, "CENTRAL_API", req.to_bank, "TRANSFER_SENT", req.amount, metadata)]
+        if status_final == "COMPLETED" and fee:
+            entries.append((uuid.uuid4(), "PIXEL_BANK", "MAIN_VAULT", "TRANSFER_FEE", fee, {"transfer_id": str(tx_id)}))
+        for entry_id, wallet_type, wallet_id, event, amount, details in entries:
+            fields = (str(user_id), wallet_type, wallet_id, event, amount, status_final, now, json.dumps(details))
+            batch.add(q_id, (entry_id, user_id, now, *fields))
+            batch.add(q_user, (user_id, now, entry_id, *fields))
         db.execute(batch)
     except Exception as exc:
         logger.exception("No se pudo registrar el estado %s para la transferencia central %s", status_final, tx_id)
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "No se pudo registrar el estado de la transferencia.") from exc
 
+    if status_final == "COMPENSATED" and key is not None:
+        release_idempotency(db, key, tx_id)
     if failure:
         raise failure
     TRANSFER_COUNT.inc()
 
     return {
+        **quote,
         "status": "COMPLETED", 
         "transaction_id": str(tx_id), 
         "message": "Transferencia enviada exitosamente"

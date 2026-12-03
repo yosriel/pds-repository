@@ -11,6 +11,7 @@ services:
   ledger_service:
     environment:
       CENTRAL_API_URL: http://fixtures:8099
+      CENTRAL_TRANSFER_FEE: "1.25"
   fixtures:
     image: python:3.11-slim
     command: ["python", "/providers.py"]

@@ -35,7 +35,7 @@ PIXEL_MONEY_FIXTURES=1 python -m pytest tests --ignore=tests/unit
 docker compose -p pixel-money-tests -f docker-compose.yml -f tests/fixtures/compose.yml down
 ```
 
-El caso de Central verifica el movimiento contable y el débito exacto del monto enviado. El código actual carece de una tarifa de comisión propia.
+`POST /ledger/transfer-central/quote` recibe el monto y el banco de destino, y devuelve la comisión y el débito total en soles. La comisión es S/ 0.00 por defecto y las transferencias entre usuarios de Pixel Money son gratuitas. Cuando `CENTRAL_TRANSFER_FEE` configura una comisión externa, la solicitud debe incluir la comisión cotizada en `expected_fee` y un UUID en `Idempotency-Key`. El Ledger registra por separado el importe enviado y la comisión. Si la Central rechaza la operación, se devuelve el débito completo.
 
 `POST /auth/change-password` requiere una sesión válida, la contraseña actual y una nueva contraseña de al menos ocho caracteres con su confirmación. `POST /auth/request-password-reset` recibe un correo, devuelve el mismo mensaje para cualquier dirección y limita las solicitudes por IP. En pruebas, MailHog recibe el enlace de recuperación en el puerto 8025.
 
