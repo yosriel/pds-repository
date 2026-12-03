@@ -6,6 +6,7 @@ import logging
 import time
 import json
 import asyncio
+from collections import OrderedDict
 from fastapi.security import APIKeyHeader
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import FastAPI, Request, HTTPException, status, Header, Depends
@@ -77,12 +78,16 @@ app.add_middleware(
 PUBLIC_ROUTES = [
     "/auth/login",
     "/auth/register",
+    "/auth/request-password-reset",
     "/health",
     "/metrics",
     "/docs",
     "/openapi.json",
     "/api/v1/central/deposit",
 ]
+PASSWORD_RESET_WINDOW_SECONDS = 60
+PASSWORD_RESET_REQUESTS_PER_WINDOW = 5
+password_reset_attempts = OrderedDict()
 
 
 
@@ -469,6 +474,26 @@ async def proxy_change_password(request: Request, user_id: int = Depends(get_cur
         request,
         f"{AUTH_URL}/users/{user_id}/change-password"
     )
+
+
+@app.post("/auth/request-password-reset", tags=["Authentication"])
+async def proxy_request_password_reset(request: Request):
+    source = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    started, count = password_reset_attempts.get(source, (now, 0))
+    if now - started >= PASSWORD_RESET_WINDOW_SECONDS:
+        started, count = now, 0
+    if count >= PASSWORD_RESET_REQUESTS_PER_WINDOW:
+        return JSONResponse(
+            status_code=429,
+            content={"detail": "Demasiadas solicitudes de recuperación. Intenta más tarde."},
+            headers={"Retry-After": str(PASSWORD_RESET_WINDOW_SECONDS)},
+        )
+    password_reset_attempts[source] = (started, count + 1)
+    password_reset_attempts.move_to_end(source)
+    if len(password_reset_attempts) > 4096:
+        password_reset_attempts.popitem(last=False)
+    return await forward_request(request, f"{AUTH_URL}/request-password-reset")
 
 # --- Endpoints Privados (Proxy para Balance) ---
 

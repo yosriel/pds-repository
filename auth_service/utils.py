@@ -33,6 +33,8 @@ if not SECRET_KEY.strip():
 ALGORITHM = "HS256"
 
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", 60 * 24))
+RESET_TOKEN_EXPIRE_MINUTES = int(os.getenv("RESET_TOKEN_EXPIRE_MINUTES", "15"))
+PASSWORD_RESET_URL = os.getenv("PASSWORD_RESET_URL", "http://localhost:3000/reset-password")
 
 
 pwd_context = CryptContext(
@@ -192,7 +194,7 @@ if not BALANCE_SERVICE_URL:
 
 def create_password_reset_token(email: str):
     """Genera un JWT de corta duración exclusivo para resetear password"""
-    expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    expire = datetime.now(timezone.utc) + timedelta(minutes=RESET_TOKEN_EXPIRE_MINUTES)
     to_encode = {"sub": email, "type": "password_reset", "exp": expire}
     encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
     return encoded_jwt
@@ -200,7 +202,7 @@ def create_password_reset_token(email: str):
 def verify_reset_token(token: str):
     """Valida el token y extrae el email"""
     try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM], options={"require": ["exp", "sub"]})
         if payload.get("type") != "password_reset":
             return None
         email: str = payload.get("sub")
@@ -210,8 +212,7 @@ def verify_reset_token(token: str):
 
 def send_reset_email(to_email: str, token: str):
     """Envía el correo con el link de recuperación"""
-    # En un caso real, esto sería una URL de tu Frontend, ej: https://tusitio.com/reset?token=...
-    reset_link = f"http://localhost:3000/reset-password?token={token}"
+    reset_link = f"{PASSWORD_RESET_URL}?token={token}"
     
     msg = EmailMessage()
     msg.set_content(f"""

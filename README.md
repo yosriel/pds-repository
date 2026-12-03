@@ -37,6 +37,8 @@ docker compose -p pixel-money-tests -f docker-compose.yml -f tests/fixtures/comp
 
 El caso de Central verifica el movimiento contable y el débito exacto del monto enviado. El código actual carece de una tarifa de comisión propia.
 
+`POST /auth/change-password` requiere una sesión válida, la contraseña actual y una nueva contraseña de al menos ocho caracteres con su confirmación. `POST /auth/request-password-reset` recibe un correo, devuelve el mismo mensaje para cualquier dirección y limita las solicitudes por IP. En pruebas, MailHog recibe el enlace de recuperación en el puerto 8025.
+
 ## Escalado y monitoreo
 
 ```bash

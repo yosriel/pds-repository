@@ -2,10 +2,11 @@
 
 import requests
 import uuid
+from time import monotonic, sleep
 import pytest # Importar pytest para mensajes de error más claros
 
 # Importar la URL base desde conftest
-from conftest import GATEWAY_URL, build_register_payload
+from conftest import GATEWAY_URL, TEST_PASSWORD, build_register_payload
 
 def test_register_duplicate_email(test_user_token):
     """
@@ -44,3 +45,51 @@ def test_login_invalid_credentials():
     assert r.status_code == 401, \
         f"Login inválido fallido. Esperado status 401, recibido {r.status_code}. Respuesta: {r.text}"
     print(f"[Test] Login inválido correctamente rechazado con status 401.")
+def test_change_password(new_test_user):
+    user = new_test_user()
+    headers = {"Authorization": f"Bearer {user['token']}"}
+    endpoint = f"{GATEWAY_URL}/auth/change-password"
+    new_password = "fixture-nueva-clave"
+    payload = {
+        "current_password": TEST_PASSWORD,
+        "new_password": new_password,
+        "confirm_password": "fixture-confirmacion-incorrecta",
+    }
+    assert requests.post(endpoint, json=payload, timeout=10).status_code == 401
+    assert requests.post(endpoint, json=payload, headers=headers, timeout=10).status_code == 400
+    payload["confirm_password"] = new_password
+    response = requests.post(endpoint, json=payload, headers=headers, timeout=10)
+    assert response.status_code == 200, response.text
+
+    login = f"{GATEWAY_URL}/auth/login"
+    assert requests.post(login, data={"username": user["email"], "password": TEST_PASSWORD}, timeout=10).status_code == 401
+    response = requests.post(login, data={"username": user["email"], "password": new_password}, timeout=10)
+    assert response.status_code == 200, response.text
+    assert response.json()["user_id"] == user["user_id"]
+
+
+def test_password_reset_keeps_email_private(simulated_providers, new_test_user):
+    user = new_test_user()
+    unknown_email = f"unknown-{uuid.uuid4()}@example.com"
+    endpoint = f"{GATEWAY_URL}/auth/request-password-reset"
+    known = requests.post(endpoint, json={"email": user["email"]}, timeout=10)
+    unknown = requests.post(endpoint, json={"email": unknown_email}, timeout=10)
+    assert known.status_code == unknown.status_code == 200
+    assert known.json() == unknown.json()
+
+    def messages_for(email):
+        response = requests.get(
+            "http://localhost:8025/api/v2/search", params={"kind": "to", "query": email}, timeout=5
+        )
+        response.raise_for_status()
+        return response.json()["items"]
+
+    deadline = monotonic() + 6
+    messages = messages_for(user["email"])
+    while not messages and monotonic() < deadline:
+        sleep(0.25)
+        messages = messages_for(user["email"])
+    assert len(messages) == 1
+    body = messages[0]["Content"]["Body"]
+    assert "reset-password?token" in body
+    assert not messages_for(unknown_email)
