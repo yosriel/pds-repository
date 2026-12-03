@@ -24,8 +24,9 @@ logger = logging.getLogger("Watchdog")
 N8N_ALERT_WEBHOOK = os.getenv("N8N_ALERT_WEBHOOK", "http://n8n:5678/webhook/recovery")
 # Intervalo entre chequeos, en segundos.
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", 60))
-# Nombres de los contenedores a monitorear (deben coincidir con docker-compose.yml).
-MONITORED_CONTAINERS = [
+# Servicios de Compose a monitorear, incluidas todas sus réplicas.
+COMPOSE_PROJECT = os.getenv("WATCHDOG_COMPOSE_PROJECT", "pixel-money-v2")
+MONITORED_SERVICES = [
     "gateway_service",
     "auth_service",
     "balance_service",
@@ -49,44 +50,36 @@ except Exception as e:
     exit(1)
 
 def check_containers():
-    """
-    Realiza un ciclo de verificación del estado de los contenedores monitoreados.
-    Intenta reiniciar los que no estén 'running' o 'healthy'.
-    """
-    logger.info("Iniciando ciclo de verificación de contenedores...")
-    for container_name in MONITORED_CONTAINERS:
-        container = None # Resetear para cada contenedor
+    """Comprueba y reinicia las réplicas no disponibles del proyecto Compose."""
+    for service in MONITORED_SERVICES:
         try:
-            container = docker_client.containers.get(container_name)
-            container_status = container.status 
-            
-            # Obtenemos el estado de salud si el contenedor lo tiene definido.
-            health_status = container.attrs.get("State", {}).get("Health", {}).get("Status")
-            
+            containers = docker_client.containers.list(all=True, filters={"label": [
+                f"com.docker.compose.project={COMPOSE_PROJECT}",
+                f"com.docker.compose.service={service}",
+                "com.docker.compose.oneoff=False",
+            ]})
+            if not containers:
+                send_alert(service, "no_encontrado_por_watchdog", "El servicio no tiene contenedores.")
+            for container in containers:
+                check_container(container)
+        except docker.errors.DockerException as exc:
+            logger.exception("No se pudo listar el servicio %s", service)
+            send_alert(service, "error_verificacion_watchdog", str(exc))
 
-            # Condición de fallo: No está corriendo O está explícitamente no saludable.
-            is_unhealthy = container_status != "running" or health_status == "unhealthy"
 
-            if is_unhealthy:
-                logger.warning(f"⚠️ Contenedor '{container_name}' detectado en estado: {container_status} (Salud: {health_status or 'N/A'}). Intentando reiniciar...")
-                try:
-                    container.restart(timeout=30) # Intenta reiniciar, espera hasta 30s
-                    logger.info(f"Contenedor '{container_name}' reiniciado exitosamente por Watchdog.")
-                    send_alert(container_name, "reiniciado_por_watchdog", f"Estado anterior: {container_status}, Salud anterior: {health_status or 'N/A'}")
-                except Exception as restart_err:
-                    logger.error(f"Error al intentar reiniciar '{container_name}': {restart_err}", exc_info=True)
-                    send_alert(container_name, "fallo_reinicio_watchdog", str(restart_err))
-            
+def check_container(container):
+    try:
+        container.reload()
+        health = container.attrs.get("State", {}).get("Health", {}).get("Status", "N/A")
+        if container.status == "running" and health != "unhealthy":
+            return
+        previous_status = f"Estado anterior: {container.status}. Salud anterior: {health}."
+        container.restart(timeout=30)
+        send_alert(container.name, "reiniciado_por_watchdog", previous_status)
+    except docker.errors.DockerException as exc:
+        logger.exception("No se pudo recuperar el contenedor %s", container.name)
+        send_alert(container.name, "fallo_reinicio_watchdog", str(exc))
 
-        except docker.errors.NotFound:
-            # El contenedor no existe según Docker.
-            logger.error(f"Contenedor '{container_name}' no encontrado. ¿Está definido correctamente en docker-compose.yml y desplegado?")
-            # Notificamos que no se encontró, podría ser un error de configuración.
-            send_alert(container_name, "no_encontrado_por_watchdog", "docker.errors.NotFound")
-        except Exception as e:
-            # Captura cualquier otro error durante la verificación de este contenedor.
-            logger.error(f"❓ Error inesperado al verificar '{container_name}': {e}", exc_info=True)
-            send_alert(container_name, "error_verificacion_watchdog", str(e))
 
 def send_alert(container_name: str, action: str, detail: str = "N/A"):
     """
@@ -115,7 +108,7 @@ def send_alert(container_name: str, action: str, detail: str = "N/A"):
 # --- Bucle Principal del Watchdog ---
 if __name__ == "__main__":
     logger.info("--- [Watchdog Pixel Money] Iniciado ---")
-    logger.info(f"Monitoreando contenedores: {', '.join(MONITORED_CONTAINERS)}")
+    logger.info(f"Monitoreando servicios de {COMPOSE_PROJECT}: {', '.join(MONITORED_SERVICES)}")
     logger.info(f"Intervalo de chequeo: {CHECK_INTERVAL} segundos")
     logger.info(f"Notificando eventos a: {N8N_ALERT_WEBHOOK}")
 

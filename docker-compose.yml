@@ -4,6 +4,13 @@
 # con otra copia del repositorio que también se llame "billetera-digital".
 name: pixel-money-v2
 
+x-database-env: &database-env
+  DB_HOST: ${DB_HOST:-mariadb}
+  DB_NAME: ${DB_NAME}
+  DB_USER: ${DB_USER}
+  DB_PASS: ${DB_PASS}
+  DB_SSL: ${DB_SSL:-false}
+
 services:
 
   # -------------------------
@@ -40,7 +47,9 @@ services:
     ports:
       - "9042:9042" 
     environment:
-      - CASSANDRA_DC=dc1
+      CASSANDRA_DC: dc1
+      MAX_HEAP_SIZE: ${CASSANDRA_MAX_HEAP_SIZE:-1G}
+      HEAP_NEWSIZE: ${CASSANDRA_HEAP_NEWSIZE:-256M}
     volumes:
       - cassandra1_data:/var/lib/cassandra
     networks:
@@ -56,12 +65,23 @@ services:
   # -------------------------
   auth_service:
     build: ./auth_service
-    container_name: auth_service
     restart: always
-    env_file: 
-      - ./auth_service/.env
+    env_file:
+      - path: ./auth_service/.env
+        required: false
+    environment:
+      <<: *database-env
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Configura JWT_SECRET_KEY en .env}
+      DECOLECTA_TOKEN: ${DECOLECTA_TOKEN:-}
+      DECOLECTA_API_URL: ${DECOLECTA_API_URL:-https://api.decolecta.com/v1/reniec/dni}
+      BALANCE_SERVICE_URL: http://balance_service:8000
+      CENTRAL_API_URL: ${CENTRAL_API_URL:-}
+      CENTRAL_WALLET_TOKEN: ${CENTRAL_WALLET_TOKEN:-}
+      SMTP_HOST: ${SMTP_HOST:-mailhog}
+      SMTP_PORT: ${SMTP_PORT:-1025}
+      PASSWORD_RESET_URL: ${PASSWORD_RESET_URL:-http://localhost:3000/reset-password}
     ports:
-      - "8001:8000"
+      - "127.0.0.1:8001:8000"
     networks:
       - wallet_net
     depends_on:
@@ -75,12 +95,15 @@ services:
 
   balance_service:
     build: ./balance_service
-    container_name: balance_service
     restart: always
-    env_file: 
-      - ./balance_service/.env
-    ports:
-      - "8003:8000"
+    env_file:
+      - path: ./balance_service/.env
+        required: false
+    environment:
+      <<: *database-env
+      LEDGER_SERVICE_URL: http://ledger_service:8000
+      DECOLECTA_TOKEN: ${DECOLECTA_TOKEN:-}
+      DECOLECTA_API_URL: ${DECOLECTA_API_URL:-https://api.decolecta.com/v1/reniec/dni}
     networks:
       - wallet_net
     depends_on:
@@ -94,12 +117,20 @@ services:
 
   ledger_service:
     build: ./ledger_service
-    container_name: ledger_service
     restart: always
-    env_file: 
-      - ./ledger_service/.env
-    ports:
-      - "8002:8000"
+    env_file:
+      - path: ./ledger_service/.env
+        required: false
+    environment:
+      CASSANDRA_HOST: cassandra1
+      CASSANDRA_KEYSPACE: ${CASSANDRA_KEYSPACE:-ledger}
+      BALANCE_SERVICE_URL: http://balance_service:8000
+      INTERBANK_SERVICE_URL: http://interbank_service:8000
+      INTERBANK_API_KEY: ${INTERBANK_API_KEY:?Configura INTERBANK_API_KEY en .env}
+      AUTH_SERVICE_URL: http://auth_service:8000
+      GROUP_SERVICE_URL: http://group_service:8000
+      CENTRAL_API_URL: ${CENTRAL_API_URL:-}
+      CENTRAL_WALLET_TOKEN: ${CENTRAL_WALLET_TOKEN:-}
     networks:
       - wallet_net
     depends_on:
@@ -115,12 +146,15 @@ services:
 
   group_service:
     build: ./group_service
-    container_name: group_service
     restart: always
-    env_file: 
-      - ./group_service/.env
-    ports:
-      - "8004:8000"
+    env_file:
+      - path: ./group_service/.env
+        required: false
+    environment:
+      <<: *database-env
+      BALANCE_SERVICE_URL: http://balance_service:8000
+      AUTH_SERVICE_URL: http://auth_service:8000
+      LEDGER_SERVICE_URL: http://ledger_service:8000
     networks:
       - wallet_net
     depends_on:
@@ -134,12 +168,14 @@ services:
 
   interbank_service:
     build: ./interbank_service
-    container_name: interbank_service
     restart: always
-    env_file: 
-      - ./interbank_service/.env
+    env_file:
+      - path: ./interbank_service/.env
+        required: false
+    environment:
+      EXPECTED_API_KEY: ${INTERBANK_API_KEY:?Configura INTERBANK_API_KEY en .env}
     ports:
-      - "8090:8000"
+      - "127.0.0.1:8090:8000"
     networks:
       - wallet_net
     healthcheck:
@@ -151,13 +187,16 @@ services:
   # --- API Gateway ---
   gateway_service:
     build: ./gateway_service
-    container_name: gateway_service
     restart: always
-    environment: 
-      - AUTH_URL=http://auth_service:8000
-      - BALANCE_URL=http://balance_service:8000
-      - LEDGER_URL=http://ledger_service:8000
-      - GROUP_URL=http://group_service:8000
+    env_file:
+      - path: ./gateway_service/.env
+        required: false
+    environment:
+      AUTH_SERVICE_URL: http://auth_service:8000
+      BALANCE_SERVICE_URL: http://balance_service:8000
+      LEDGER_SERVICE_URL: http://ledger_service:8000
+      GROUP_SERVICE_URL: http://group_service:8000
+      CENTRAL_WALLET_TOKEN: ${CENTRAL_WALLET_TOKEN:?Configura CENTRAL_WALLET_TOKEN en .env}
     ports:
       - "8080:8080"
     networks:
@@ -274,10 +313,11 @@ services:
     container_name: watchdog
     restart: always
     environment:
-      - N8N_RECOVERY_WEBHOOK_URL=http://n8n:5678/webhook/recovery
+      - N8N_ALERT_WEBHOOK=http://n8n:5678/webhook/recovery
+      - WATCHDOG_COMPOSE_PROJECT=${COMPOSE_PROJECT_NAME}
       - CHECK_INTERVAL=60
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+      - ${WATCHDOG_DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
     networks:
       - wallet_net
     depends_on:
