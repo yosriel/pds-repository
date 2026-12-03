@@ -176,6 +176,25 @@ async def get_transaction_by_id(session: Session, tx_id: uuid.UUID) -> Optional[
     except Exception as e:
         logger.error(f"Error al obtener transacción {tx_id}: {e}", exc_info=True)
         return None
+
+
+def reserve_idempotency(session: Session, key: uuid.UUID, tx_id: uuid.UUID):
+    return session.execute(
+        f"INSERT INTO {KEYSPACE}.idempotency_keys (key, transaction_id) VALUES (%s, %s) IF NOT EXISTS",
+        (key, tx_id),
+    )
+
+
+def release_idempotency(session: Session, key: uuid.UUID, tx_id: uuid.UUID) -> None:
+    try:
+        session.execute(
+            f"DELETE FROM {KEYSPACE}.idempotency_keys WHERE key = %s IF transaction_id = %s",
+            (key, tx_id),
+        )
+    except Exception:
+        logger.exception("No se pudo liberar la reserva de la transacción %s", tx_id)
+
+
 # --- Endpoints de la API ---
 
 @app.post("/deposit", response_model=schemas.Transaction, status_code=status.HTTP_201_CREATED, tags=["Transactions"])
@@ -191,8 +210,9 @@ async def deposit(
     if existing_tx_id:
         logger.info(f"Depósito duplicado (Key: {idempotency_key}). Devolviendo tx: {existing_tx_id}")
         tx_data = await get_transaction_by_id(db, existing_tx_id)
-        if tx_data: return schemas.Transaction(**tx_data)
-        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Error de idempotencia: Tx original no encontrada")
+        if tx_data and tx_data["user_id"] == req.user_id and tx_data["type"] == "DEPOSIT":
+            return schemas.Transaction(**tx_data)
+        raise HTTPException(status.HTTP_409_CONFLICT, "La clave ya está reservada para otra operación.")
 
     tx_id = uuid.uuid4()
     now = datetime.now(timezone.utc)
@@ -238,7 +258,7 @@ async def deposit(
 
     try:
         idempotency_uuid = uuid.UUID(idempotency_key)
-        db.execute(f"INSERT INTO {KEYSPACE}.idempotency_keys (key, transaction_id) VALUES (%s, %s)", (idempotency_uuid, tx_id))
+        reserve_idempotency(db, idempotency_uuid, tx_id)
         db.execute(f"UPDATE {KEYSPACE}.transactions SET status = %s, updated_at = %s WHERE id = %s", (status_final, datetime.now(timezone.utc), tx_id))
         db.execute(f"UPDATE {KEYSPACE}.transactions_by_user SET status = %s, updated_at = %s WHERE user_id = %s AND created_at = %s AND id = %s", (status_final, datetime.now(timezone.utc), req.user_id, now, tx_id)) # ¡Fix! Añadido update
 
@@ -272,9 +292,9 @@ async def transfer(
     if existing_tx_id:
         logger.info(f"Transferencia duplicada detectada (Key: {idempotency_key}). Devolviendo tx: {existing_tx_id}")
         tx_data = await get_transaction_by_id(db, existing_tx_id)
-        if tx_data: return schemas.Transaction(**tx_data)
-        logger.error(f"INCONSISTENCIA: Key {idempotency_key} existe pero tx_id {existing_tx_id} no encontrado.")
-        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Error de idempotencia: Transacción original no encontrada")
+        if tx_data and tx_data["user_id"] == req.user_id and tx_data["type"] == "TRANSFER":
+            return schemas.Transaction(**tx_data)
+        raise HTTPException(status.HTTP_409_CONFLICT, "La clave ya está reservada para otra operación.")
 
     tx_id = uuid.uuid4()
     now = datetime.now(timezone.utc)
@@ -400,8 +420,7 @@ async def transfer(
     if status_final == "COMPLETED":
         try:
             idempotency_uuid = uuid.UUID(idempotency_key)
-            db.execute(f"INSERT INTO {KEYSPACE}.idempotency_keys (key, transaction_id) VALUES (%s, %s)",
-                       (idempotency_uuid, tx_id))
+            reserve_idempotency(db, idempotency_uuid, tx_id)
             db.execute(f"UPDATE {KEYSPACE}.transactions SET status = %s, metadata = %s, updated_at = %s WHERE id = %s",
                        (status_final, json.dumps(metadata), datetime.now(timezone.utc), tx_id))
             LEDGER_P2P_TRANSFERS_TOTAL.inc() # Incrementamos métrica
@@ -440,8 +459,9 @@ async def contribute_to_group(
     if existing_tx_id:
         logger.info(f"Aporte duplicado (Key: {idempotency_key}). Devolviendo tx: {existing_tx_id}")
         tx_data = await get_transaction_by_id(db, existing_tx_id)
-        if tx_data: return schemas.Transaction(**tx_data)
-        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Error de idempotencia: Tx original no encontrada")
+        if tx_data and tx_data["user_id"] == sender_id and tx_data["type"] == "CONTRIBUTION_SENT":
+            return schemas.Transaction(**tx_data)
+        raise HTTPException(status.HTTP_409_CONFLICT, "La clave ya está reservada para otra operación.")
 
     tx_id_sent = uuid.uuid4()
     tx_id_received = uuid.uuid4()
@@ -513,7 +533,7 @@ async def contribute_to_group(
         batch.add(q_received_group, (group_id, now, tx_id_received, sender_id, str(sender_id), str(group_id), decimal_amount, currency, status_final, now, metadata_json))
 
         db.execute(batch)
-        db.execute(f"INSERT INTO {KEYSPACE}.idempotency_keys (key, transaction_id) VALUES (%s, %s)", (uuid.UUID(idempotency_key), tx_id_sent))
+        reserve_idempotency(db, uuid.UUID(idempotency_key), tx_id_sent)
 
         CONTRIBUTION_COUNT.inc() 
 
@@ -653,14 +673,31 @@ async def transfer_p2p(
     recipient_phone = req.destination_phone_number
     amount = req.amount
 
-    existing_tx_id = check_idempotency(db, idempotency_key)
-    if existing_tx_id:
-        logger.info(f"Transferencia P2P duplicada. Devolviendo tx: {existing_tx_id}")
-        tx_data = await get_transaction_by_id(db, existing_tx_id)
-        if tx_data: return schemas.Transaction(**tx_data)
-        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Error de idempotencia")
-
+    try:
+        key = uuid.UUID(idempotency_key)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Idempotency-Key debe ser un UUID.") from exc
     tx_id_debit = uuid.uuid4()
+    try:
+        reservation = reserve_idempotency(db, key, tx_id_debit)
+    except Exception as exc:
+        logger.exception("No se pudo reservar la transacción P2P %s", tx_id_debit)
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Idempotencia no disponible.") from exc
+
+    if not reservation.was_applied:
+        existing_tx_id = reservation.one()["transaction_id"]
+        tx_data = await get_transaction_by_id(db, existing_tx_id) if existing_tx_id else None
+        if (
+            tx_data
+            and tx_data["user_id"] == sender_id
+            and tx_data["type"] == "P2P_SENT"
+            and tx_data["status"] == "COMPLETED"
+            and Decimal(str(tx_data["amount"])) == Decimal(str(amount))
+            and json.loads(tx_data["metadata"] or "{}").get("destination_phone") == recipient_phone
+        ):
+            return schemas.Transaction(**tx_data)
+        raise HTTPException(status.HTTP_409_CONFLICT, "La clave ya está reservada para una transferencia.")
+
     tx_id_credit = uuid.uuid4()
     now = datetime.now(timezone.utc)
     currency = "PEN"
@@ -671,6 +708,7 @@ async def transfer_p2p(
     recipient_name = "Usuario Pixel"
 
     async with httpx.AsyncClient(timeout=10.0) as client:
+        debit_pending = False
         try:
             # 1. Obtener datos del REMITENTE (Para guardarlos en el historial del destino)
             # Esto es lo nuevo: Buscamos quién envía para que el otro sepa quién fue
@@ -698,24 +736,40 @@ async def transfer_p2p(
             check_res = await client.post(f"{BALANCE_SERVICE_URL}/balance/check", json={"user_id": sender_id, "amount": amount})
             check_res.raise_for_status()
 
+            debit_pending = True
             debit_res = await client.post(f"{BALANCE_SERVICE_URL}/balance/debit", json={"user_id": sender_id, "amount": amount})
+            if debit_res.status_code in (400, 404, 422):
+                debit_pending = False
             debit_res.raise_for_status()
 
             # 4. Acreditar Destinatario
             try:
                 credit_res = await client.post(f"{BALANCE_SERVICE_URL}/balance/credit", json={"user_id": recipient_id, "amount": amount})
                 credit_res.raise_for_status()
-            except Exception:
-                # Reversión si falla crédito
-                await client.post(f"{BALANCE_SERVICE_URL}/balance/credit", json={"user_id": sender_id, "amount": amount})
-                raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Fallo destino. Revertido.")
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code in (400, 404, 422):
+                    refund = await client.post(
+                        f"{BALANCE_SERVICE_URL}/balance/credit", json={"user_id": sender_id, "amount": amount}
+                    )
+                    refund.raise_for_status()
+                    debit_pending = False
+                    raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Crédito rechazado. Débito revertido.") from exc
+                raise
 
+        except HTTPException:
+            raise
         except httpx.HTTPStatusError as e:
             status_code = e.response.status_code
-            detail = e.response.json().get("detail", "Error interno.")
+            try:
+                detail = e.response.json().get("detail", "Error interno.")
+            except (ValueError, AttributeError):
+                detail = "Error interno."
             raise HTTPException(status_code=status_code, detail=detail)
         except httpx.RequestError:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Error de comunicación.")
+        finally:
+            if not debit_pending:
+                release_idempotency(db, key, tx_id_debit)
 
     # --- PASO FINAL: Guardar en Cassandra con METADATOS ---
     try:
@@ -742,7 +796,6 @@ async def transfer_p2p(
         batch.add(q_recv_user, (recipient_id, now, tx_id_credit, str(sender_id), str(recipient_id), amount, currency, now, meta_received))
 
         db.execute(batch)
-        db.execute(f"INSERT INTO {KEYSPACE}.idempotency_keys (key, transaction_id) VALUES (%s, %s)", (uuid.UUID(idempotency_key), tx_id_debit))
         LEDGER_P2P_TRANSFERS_TOTAL.inc()
 
         tx_data = await get_transaction_by_id(db, tx_id_debit)
@@ -846,7 +899,7 @@ async def process_central_deposit(payload: dict, db: Session = Depends(get_db)):
             logger.error(f"Error de conexión Balance Service: {e}")
             raise HTTPException(status_code=503, detail="Error de conexión interno")
 
-    db.execute(f"INSERT INTO {KEYSPACE}.idempotency_keys (key, transaction_id) VALUES (%s, %s)", (idempotency_key_uuid, tx_id))
+    reserve_idempotency(db, idempotency_key_uuid, tx_id)
     # --- PASO 4: Registrar en Historial (Cassandra) ---
     try:
         decimal_amount = Decimal(str(amount))
