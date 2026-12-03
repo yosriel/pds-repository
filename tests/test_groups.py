@@ -252,3 +252,61 @@ def test_only_leader_can_withdraw_from_group(new_test_user, idempotency_key):
     movement, = (entry for entry in group_history.json() if entry["type"] == "GROUP_WITHDRAWAL")
     assert movement["amount"] == pytest.approx(25)
     assert movement["destination_wallet_id"] == str(leader["user_id"])
+
+
+def test_leader_departure_promotes_next_active_turn(new_test_user, idempotency_key):
+    leader = new_test_user()
+    last_to_accept = new_test_user()
+    next_in_turn = new_test_user()
+    pending_user = new_test_user()
+    leader_headers = {"Authorization": f"Bearer {leader['token']}"}
+
+    response = requests.post(
+        f"{GATEWAY_URL}/groups", headers=leader_headers, json={"name": "Junta con turnos"}, timeout=15
+    )
+    response.raise_for_status()
+    group_url = f"{GATEWAY_URL}/groups/{response.json()['id']}"
+    group_id = response.json()["id"]
+    leave_url = f"{GATEWAY_URL}/groups/me/leave/{group_id}"
+
+    for member in (last_to_accept, next_in_turn, pending_user):
+        invitation = requests.post(
+            f"{group_url}/invite", headers=leader_headers,
+            json={"phone_number_to_invite": member["phone_number"]}, timeout=10,
+        )
+        invitation.raise_for_status()
+    assert requests.delete(leave_url, headers=leader_headers, timeout=10).status_code == 409
+
+    for member in (next_in_turn, last_to_accept):
+        acceptance = requests.post(
+            f"{GATEWAY_URL}/groups/me/accept/{group_id}",
+            headers={"Authorization": f"Bearer {member['token']}"}, timeout=10,
+        )
+        acceptance.raise_for_status()
+    current = requests.get(group_url, headers=leader_headers, timeout=10)
+    current.raise_for_status()
+    assert current.json()["turn_order"] == [leader["user_id"], next_in_turn["user_id"], last_to_accept["user_id"]]
+
+    central_deposit(leader["user_id"], 25).raise_for_status()
+    contribution = requests.post(
+        f"{GATEWAY_URL}/ledger/contribute",
+        headers={**leader_headers, "Idempotency-Key": idempotency_key},
+        json={"group_id": group_id, "amount": 25}, timeout=10,
+    )
+    contribution.raise_for_status()
+    assert requests.delete(leave_url, headers=leader_headers, timeout=10).status_code == 409
+    settlement = requests.post(
+        f"{group_url}/leader-withdrawal", headers=leader_headers, json={"amount": 25}, timeout=15
+    )
+    settlement.raise_for_status()
+
+    departure = requests.delete(leave_url, headers=leader_headers, timeout=10)
+    assert departure.status_code == 204, departure.text
+    assert requests.get(group_url, headers=leader_headers, timeout=10).status_code == 403
+    successor_headers = {"Authorization": f"Bearer {next_in_turn['token']}"}
+    current = requests.get(group_url, headers=successor_headers, timeout=10)
+    current.raise_for_status()
+    group = current.json()
+    assert group["leader_user_id"] == next_in_turn["user_id"]
+    assert group["turn_order"] == [next_in_turn["user_id"], last_to_accept["user_id"]]
+    assert {member["user_id"]: member["role"] for member in group["members"]}[next_in_turn["user_id"]] == "leader"
