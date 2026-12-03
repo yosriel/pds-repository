@@ -12,10 +12,11 @@ from dotenv import load_dotenv
 
 # Cargar variables de entorno (para CENTRAL_WALLET_TOKEN)
 # Asume que hay un .env en gateway_service/ o que la variable está en el entorno
+load_dotenv(dotenv_path='.env')
 load_dotenv(dotenv_path='./gateway_service/.env')
 
 # URL base del API Gateway
-GATEWAY_URL = "http://localhost:8080"
+GATEWAY_URL = os.getenv("GATEWAY_URL", "http://localhost:8080")
 # Token que el Gateway exige en el webhook de la API Central (ver gateway_service/.env.example)
 CENTRAL_WALLET_TOKEN = os.getenv("CENTRAL_WALLET_TOKEN", "pixel-token")
 TEST_PASSWORD = "password123" # El esquema UserCreate exige mínimo 8 caracteres
@@ -27,8 +28,7 @@ def build_register_payload(email: str = None, password: str = TEST_PASSWORD) -> 
     DNI de 8 dígitos, email, contraseña (>= 8) y celular (9 a 15 caracteres).
     DNI y celular son únicos en auth_service, por eso se generan aleatorios.
     """
-    # Se evita 99999999 (DNI reservado como backdoor de pruebas en auth_service)
-    dni = f"{random.randint(10000000, 99999998)}"
+    dni = f"{random.randint(10000000, 99999999)}"
     phone = f"9{random.randint(0, 99999999):08d}"
     return {
         "dni": dni,
@@ -109,3 +109,17 @@ def auth_headers(test_user_token):
 def idempotency_key() -> str:
     """Fixture para generar una clave de idempotencia UUID única para cada prueba."""
     return str(uuid.uuid4())
+
+
+@pytest.fixture
+def new_test_user():
+    def create():
+        return register_and_login(build_register_payload())
+
+    return create
+
+
+@pytest.fixture
+def simulated_providers():
+    if os.getenv("PIXEL_MONEY_FIXTURES") != "1":
+        pytest.skip("Requiere el entorno aislado tests/fixtures/compose.yml.")

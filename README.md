@@ -27,7 +27,15 @@ python -m pytest tests/unit
 python -m pytest tests --ignore=tests/unit
 ```
 
-La segunda ejecución usa el Gateway local, MariaDB, Cassandra y el simulador interbancario. Ejecútala sobre datos de prueba, ya que crea cuentas y movimientos.
+La segunda ejecución usa el Gateway local, MariaDB, Cassandra y el simulador interbancario. Para aislar las cuentas y simular RENIEC y la Central, usa una instancia de pruebas separada. Detén primero cualquier instancia que esté usando los mismos puertos.
+
+```bash
+docker compose -p pixel-money-tests -f docker-compose.yml -f tests/fixtures/compose.yml up -d --build
+PIXEL_MONEY_FIXTURES=1 python -m pytest tests --ignore=tests/unit
+docker compose -p pixel-money-tests -f docker-compose.yml -f tests/fixtures/compose.yml down
+```
+
+El caso de Central verifica el movimiento contable y el débito exacto del monto enviado. El código actual carece de una tarifa de comisión propia.
 
 ## Escalado y monitoreo
 
