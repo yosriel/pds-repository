@@ -5,6 +5,12 @@
 #   Fase 2: pruebas funcionales, de integración y concurrencia contra el Gateway (localhost:8080).
 # Uso: ./run_tests.sh          -> ambas fases
 #      ./run_tests.sh unit     -> solo la fase 1
+#      ./run_tests.sh coverage -> cobertura de los seis microservicios
+
+if [ "${1:-}" = "coverage" ]; then
+    shift
+    exec python tests/measure_backend_coverage.py "$@"
+fi
 
 echo "Ejecutando la suite de pruebas de Pixel Money..."
 

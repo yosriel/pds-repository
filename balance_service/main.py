@@ -125,38 +125,37 @@ def metrics():
 def health_check():
     return {"status": "ok", "service": "balance_service"}
 
-# --- HELPER: Validación DNI (Con MOCK para Pruebas) ---
 async def validar_dni_reniec(dni: str) -> str:
-    """
-    Valida DNI. Incluye 'Puerta Trasera' para pruebas de estrés.
-    """
-    # 1. MODO PRUEBAS DE ESTRÉS (Backdoor)
-    if dni == "99999999": 
-        return "Usuario de Prueba (Stress Test)"
-
-    # 2. Validación real
+    """Obtiene la identidad confirmada por RENIEC antes de autorizar el préstamo."""
     if not dni or len(dni) != 8 or not dni.isdigit():
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "DNI inválido.")
 
     if not DECOLECTA_API_URL or not DECOLECTA_TOKEN:
-        return "Usuario Validado (Modo Dev)"
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Validación de identidad no disponible.")
 
     try:
         async with httpx.AsyncClient() as client:
             response = await client.get(
-                f"{DECOLECTA_API_URL}?numero={dni}",
+                DECOLECTA_API_URL,
+                params={"numero": dni},
                 headers={"Authorization": f"Bearer {DECOLECTA_TOKEN}"},
-                timeout=5.0
+                timeout=5.0,
             )
-            if response.status_code == 200:
-                data = response.json()
-                return data.get("full_name") or "Ciudadano Peruano"
-            elif response.status_code == 404:
-                raise HTTPException(status.HTTP_400_BAD_REQUEST, "DNI no encontrado en RENIEC.")
-            else:
-                return "Validación Pendiente (API Error)"
-    except httpx.RequestError:
-        return "Validación Pendiente (Timeout)"
+        if response.status_code in (400, 404, 422):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "DNI no encontrado en RENIEC.")
+        response.raise_for_status()
+        data = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Validación de identidad no disponible.") from exc
+    if not isinstance(data, dict) or data.get("success") is False or str(data.get("numero", dni)) != dni:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "DNI no validado por RENIEC.")
+    name = data.get("full_name")
+    if not isinstance(name, str) or not name.strip():
+        parts = (data.get(field) for field in ("nombres", "apellido_paterno", "apellido_materno"))
+        name = " ".join(part.strip() for part in parts if isinstance(part, str) and part.strip())
+    if not name:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "DNI no validado por RENIEC.")
+    return name.strip()
 
 # balance_service/main.py - PARTE 2 (Pegar debajo de la Parte 1)
 
@@ -345,7 +344,6 @@ async def request_loan(
     user_id = x_user_id
     amount_principal = Decimal(str(req.amount))
     
-    # 1. Validar (o usar el truco 99999999)
     nombre_real = await validar_dni_reniec(req.dni)
     logger.info(f"Préstamo para {user_id}. DNI: {req.dni} ({nombre_real})")
 
@@ -467,40 +465,30 @@ def pay_loan(
 
 @app.delete("/accounts/{user_id}", tags=["Internal"])
 def delete_account_internal(user_id: int, db: Session = Depends(get_db)):
-    """
-    Elimina la cuenta y datos financieros. 
-    BLOQUEA si hay deuda activa.
-    """
+    """Elimina la cuenta financiera cuando el usuario ya liquidó su saldo y sus deudas."""
     logger.info(f"Solicitud de eliminación de cuenta financiera para user_id: {user_id}")
     
-    # 1. Verificar Deuda Activa
-    active_loan = db.query(Loan).filter(
-        Loan.user_id == user_id, 
-        Loan.status == LoanStatus.ACTIVE
-    ).first()
-    
-    if active_loan:
-        logger.warning(f"Eliminación bloqueada: El usuario {user_id} tiene deuda activa.")
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, 
-            detail=f"No puedes eliminar tu cuenta porque tienes una deuda pendiente de S/ {active_loan.outstanding_balance}."
-        )
-
     try:
         with db.begin():
-            # 2. Eliminar historial de préstamos (ya sabemos que son pagados)
+            active_loan = db.query(Loan).filter(
+                Loan.user_id == user_id, Loan.status == LoanStatus.ACTIVE
+            ).first()
+            if active_loan:
+                raise HTTPException(
+                    status.HTTP_400_BAD_REQUEST,
+                    f"No puedes eliminar tu cuenta porque tienes una deuda pendiente de S/ {active_loan.outstanding_balance}.",
+                )
+
             db.query(Loan).filter(Loan.user_id == user_id).delete()
-            
-            # 3. Eliminar la cuenta de saldo
-            account = db.query(Account).filter(Account.user_id == user_id).first()
+            account = db.query(Account).filter(Account.user_id == user_id).with_for_update().first()
             if account:
+                if account.balance != 0:
+                    raise HTTPException(status.HTTP_400_BAD_REQUEST, "Liquida el saldo de la cuenta antes de cerrarla.")
                 db.delete(account)
-            
-            db.commit()
-            logger.info(f"Datos financieros eliminados para user_id: {user_id}")
-            return {"message": "Datos financieros eliminados"}
-            
-    except Exception as e:
-        db.rollback()
-        logger.error(f"Error eliminando cuenta financiera: {e}", exc_info=True)
-        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Error interno al eliminar datos financieros.")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Error eliminando cuenta financiera de usuario %s", user_id)
+        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Error interno al eliminar datos financieros.") from exc
+    logger.info("Datos financieros eliminados para user_id: %s", user_id)
+    return {"message": "Datos financieros eliminados"}

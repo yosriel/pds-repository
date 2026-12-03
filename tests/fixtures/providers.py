@@ -1,5 +1,6 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -28,4 +29,4 @@ class FixtureHandler(BaseHTTPRequestHandler):
             self.reply(200, {"success": True, "data": {}})
 
 
-ThreadingHTTPServer(("0.0.0.0", 8099), FixtureHandler).serve_forever()
+ThreadingHTTPServer((os.getenv("FIXTURE_BIND_HOST", "0.0.0.0"), 8099), FixtureHandler).serve_forever()

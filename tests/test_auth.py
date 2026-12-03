@@ -6,7 +6,7 @@ from time import monotonic, sleep
 import pytest # Importar pytest para mensajes de error más claros
 
 # Importar la URL base desde conftest
-from conftest import GATEWAY_URL, TEST_PASSWORD, build_register_payload
+from conftest import GATEWAY_URL, TEST_PASSWORD, build_register_payload, central_deposit
 
 def test_register_duplicate_email(test_user_token):
     """
@@ -93,3 +93,19 @@ def test_password_reset_keeps_email_private(simulated_providers, new_test_user):
     body = messages[0]["Content"]["Body"]
     assert "reset-password?token" in body
     assert not messages_for(unknown_email)
+
+
+@pytest.mark.parametrize(("balance", "expected"), [(0, 200), (25, 400)])
+def test_account_closure_preserves_unsettled_wallets(new_test_user, balance, expected):
+    user = new_test_user()
+    headers = {"Authorization": f"Bearer {user['token']}"}
+    if balance:
+        central_deposit(user["user_id"], balance).raise_for_status()
+    response = requests.delete(f"{GATEWAY_URL}/auth/me", headers=headers, timeout=15)
+    assert response.status_code == expected
+    profile = requests.get(f"{GATEWAY_URL}/auth/me", headers=headers, timeout=10)
+    assert profile.status_code == (401 if balance == 0 else 200)
+    if balance:
+        wallet = requests.get(f"{GATEWAY_URL}/balance/me", headers=headers, timeout=10)
+        wallet.raise_for_status()
+        assert float(wallet.json()["balance"]) == balance

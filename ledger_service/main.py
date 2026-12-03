@@ -19,18 +19,9 @@ import time
 # Importaciones locales (absolutas)
 import cassandra_db
 import schemas
+from utils import load_env_vars
 
-
-try:
-    from utils import load_env_vars
-    load_env_vars() # Carga y verifica variables de entorno
-except ImportError:
-    from dotenv import load_dotenv
-    load_dotenv()
-    if 'logger' not in locals(): # Configura el logger si utils.py no lo hizo
-        logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-    logger = logging.getLogger(__name__)
-    logger.warning("Archivo utils.py no encontrado, cargando .env directamente.")
+load_env_vars()
 
 BALANCE_SERVICE_URL = os.getenv("BALANCE_SERVICE_URL")
 INTERBANK_SERVICE_URL = os.getenv("INTERBANK_SERVICE_URL")
@@ -52,10 +43,8 @@ try:
 except (InvalidOperation, ValueError) as exc:
     raise RuntimeError("CENTRAL_TRANSFER_FEE debe ser un importe no negativo en soles con dos decimales.") from exc
 
-# Configura logger (si no se hizo arriba)
-if 'logger' not in locals():
-    logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-    logger = logging.getLogger(__name__)
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
 
 # --- Inicialización de la App y Base de Datos ---
 app = FastAPI(
@@ -70,20 +59,16 @@ def startup_event():
     global db_session
     logger.info("Iniciando Ledger Service...")
     db_session = cassandra_db.get_cassandra_session()
-    if db_session:
-        try:
-            cassandra_db.create_keyspace_and_tables(db_session)
-        except Exception as e:
-            logger.critical(f"FATAL: Error al configurar schema de Cassandra: {e}. El servicio no funcionará.", exc_info=True)
-            db_session = None # Marcamos la sesión como nula
-    else:
-        logger.critical("FATAL: No se pudo conectar a Cassandra al inicio. El servicio no funcionará.")
 
 @app.on_event("shutdown")
 def shutdown_event():
+    global db_session
     if db_session and db_session.cluster:
         db_session.cluster.shutdown()
         logger.info("Conexión a Cassandra cerrada.")
+        db_session = None
+        cassandra_db.session = None
+        cassandra_db.cluster = None
 
 def get_db() -> Session:
     if db_session is None:
@@ -155,8 +140,6 @@ async def metrics_middleware(request: Request, call_next):
 
 # --- Funciones de Utilidad ---
 def check_idempotency(session: Session, key: str) -> Optional[uuid.UUID]:
-    if not key:
-        return None
     try:
         key_uuid = uuid.UUID(key)
         query = SimpleStatement(f"SELECT transaction_id FROM {KEYSPACE}.idempotency_keys WHERE key = %s")
@@ -1161,7 +1144,6 @@ async def execute_group_withdrawal(
     tx_id_credit = uuid.uuid4() # ID para la tx de ENTRADA (al miembro)
     now = datetime.now(timezone.utc)
     currency = "PEN"
-    status_final = "FAILED_UNKNOWN" # Default
 
     # URLs de servicios (deben estar definidas al inicio del archivo)
     if not BALANCE_SERVICE_URL or not GROUP_SERVICE_URL:
@@ -1214,8 +1196,6 @@ async def execute_group_withdrawal(
                 logger.critical(f"¡FALLO CRÍTICO DE SAGA (Retiro)! El dinero se movió (Tx {tx_id_credit}) pero la deuda en group_service falló: {internal_error}")
                 # No detenemos la transacción, el dinero ya se movió.
 
-            # --- PASO 4: Todo OK ---
-            status_final = "COMPLETED"
 
     except httpx.HTTPStatusError as e:
         status_code = e.response.status_code
@@ -1227,39 +1207,36 @@ async def execute_group_withdrawal(
     # ... (Otros except httpx.RequestError, Exception... se pueden añadir) ...
 
     # --- PASO 5: Escribir en Cassandra (BATCH) ---
-    if status_final == "COMPLETED":
-        try:
-            decimal_amount = Decimal(str(req.amount))
-            metadata = {"withdrawal_request_id": req.request_id}
-            metadata_json = json.dumps(metadata)
+    status_final = "COMPLETED"
+    try:
+        decimal_amount = Decimal(str(req.amount))
+        metadata = {"withdrawal_request_id": req.request_id}
+        metadata_json = json.dumps(metadata)
 
-            batch = BatchStatement()
+        batch = BatchStatement()
 
-            # Tx de SALIDA (para el historial del GRUPO)
-            q_debit_id = SimpleStatement(f"INSERT INTO {KEYSPACE}.transactions (id, user_id, source_wallet_type, source_wallet_id, destination_wallet_type, destination_wallet_id, type, amount, currency, status, created_at, updated_at, metadata) VALUES (%s, %s, 'BDG', %s, 'BDI', %s, 'GROUP_WITHDRAWAL', %s, %s, %s, %s, %s, %s)")
-            q_debit_group = SimpleStatement(f"INSERT INTO {KEYSPACE}.transactions_by_group (group_id, created_at, id, user_id, source_wallet_type, source_wallet_id, destination_wallet_type, destination_wallet_id, type, amount, currency, status, updated_at, metadata) VALUES (%s, %s, %s, %s, 'BDG', %s, 'BDI', %s, 'GROUP_WITHDRAWAL', %s, %s, %s, %s, %s)")
-            batch.add(q_debit_id, (tx_id_debit, req.member_user_id, str(req.group_id), str(req.member_user_id), decimal_amount, currency, status_final, now, now, metadata_json))
-            batch.add(q_debit_group, (req.group_id, now, tx_id_debit, req.member_user_id, str(req.group_id), str(req.member_user_id), decimal_amount, currency, status_final, now, metadata_json))
+        # Tx de SALIDA (para el historial del GRUPO)
+        q_debit_id = SimpleStatement(f"INSERT INTO {KEYSPACE}.transactions (id, user_id, source_wallet_type, source_wallet_id, destination_wallet_type, destination_wallet_id, type, amount, currency, status, created_at, updated_at, metadata) VALUES (%s, %s, 'BDG', %s, 'BDI', %s, 'GROUP_WITHDRAWAL', %s, %s, %s, %s, %s, %s)")
+        q_debit_group = SimpleStatement(f"INSERT INTO {KEYSPACE}.transactions_by_group (group_id, created_at, id, user_id, source_wallet_type, source_wallet_id, destination_wallet_type, destination_wallet_id, type, amount, currency, status, updated_at, metadata) VALUES (%s, %s, %s, %s, 'BDG', %s, 'BDI', %s, 'GROUP_WITHDRAWAL', %s, %s, %s, %s, %s)")
+        batch.add(q_debit_id, (tx_id_debit, req.member_user_id, str(req.group_id), str(req.member_user_id), decimal_amount, currency, status_final, now, now, metadata_json))
+        batch.add(q_debit_group, (req.group_id, now, tx_id_debit, req.member_user_id, str(req.group_id), str(req.member_user_id), decimal_amount, currency, status_final, now, metadata_json))
 
-            # Tx de ENTRADA (para el historial del MIEMBRO)
-            q_credit_id = SimpleStatement(f"INSERT INTO {KEYSPACE}.transactions (id, user_id, source_wallet_type, source_wallet_id, destination_wallet_type, destination_wallet_id, type, amount, currency, status, created_at, updated_at, metadata) VALUES (%s, %s, 'BDG', %s, 'BDI', %s, 'DEPOSIT', %s, %s, %s, %s, %s, %s)")
-            q_credit_user = SimpleStatement(f"INSERT INTO {KEYSPACE}.transactions_by_user (user_id, created_at, id, source_wallet_type, source_wallet_id, destination_wallet_type, destination_wallet_id, type, amount, currency, status, updated_at, metadata) VALUES (%s, %s, %s, 'BDG', %s, 'BDI', %s, 'DEPOSIT', %s, %s, %s, %s, %s)")
-            batch.add(q_credit_id, (tx_id_credit, req.member_user_id, str(req.group_id), str(req.member_user_id), decimal_amount, currency, status_final, now, now, metadata_json))
-            batch.add(q_credit_user, (req.member_user_id, now, tx_id_credit, str(req.group_id), str(req.member_user_id), decimal_amount, currency, status_final, now, metadata_json))
+        # Tx de ENTRADA (para el historial del MIEMBRO)
+        q_credit_id = SimpleStatement(f"INSERT INTO {KEYSPACE}.transactions (id, user_id, source_wallet_type, source_wallet_id, destination_wallet_type, destination_wallet_id, type, amount, currency, status, created_at, updated_at, metadata) VALUES (%s, %s, 'BDG', %s, 'BDI', %s, 'DEPOSIT', %s, %s, %s, %s, %s, %s)")
+        q_credit_user = SimpleStatement(f"INSERT INTO {KEYSPACE}.transactions_by_user (user_id, created_at, id, source_wallet_type, source_wallet_id, destination_wallet_type, destination_wallet_id, type, amount, currency, status, updated_at, metadata) VALUES (%s, %s, %s, 'BDG', %s, 'BDI', %s, 'DEPOSIT', %s, %s, %s, %s, %s)")
+        batch.add(q_credit_id, (tx_id_credit, req.member_user_id, str(req.group_id), str(req.member_user_id), decimal_amount, currency, status_final, now, now, metadata_json))
+        batch.add(q_credit_user, (req.member_user_id, now, tx_id_credit, str(req.group_id), str(req.member_user_id), decimal_amount, currency, status_final, now, metadata_json))
 
-            db.execute(batch)
+        db.execute(batch)
 
-            # Devolvemos la transacción de ENTRADA (la que le importa al miembro)
-            tx_data = await get_transaction_by_id(db, tx_id_credit)
-            if not tx_data: raise Exception("No se pudo recuperar la transacción final")
-            return schemas.Transaction(**tx_data)
+        # Devolvemos la transacción de ENTRADA (la que le importa al miembro)
+        tx_data = await get_transaction_by_id(db, tx_id_credit)
+        if not tx_data: raise Exception("No se pudo recuperar la transacción final")
+        return schemas.Transaction(**tx_data)
 
-        except Exception as e:
-            logger.critical(f"¡FALLO CRÍTICO POST-SAGA! Tx {tx_id_debit} (Retiro) tuvo éxito pero Cassandra falló: {e}", exc_info=True)
-            raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "El retiro se completó pero falló al registrarse.")
-
-    # Si la saga falló antes de "COMPLETED" (ej. 400 Fondos Insuficientes)
-    raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "La saga de retiro falló y no se completó.")
+    except Exception as e:
+        logger.critical(f"¡FALLO CRÍTICO POST-SAGA! Tx {tx_id_debit} (Retiro) tuvo éxito pero Cassandra falló: {e}", exc_info=True)
+        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "El retiro se completó pero falló al registrarse.")
 
 
 

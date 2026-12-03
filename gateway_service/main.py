@@ -7,7 +7,6 @@ import time
 import json
 import asyncio
 from collections import OrderedDict
-from fastapi.security import APIKeyHeader
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import FastAPI, Request, HTTPException, status, Header, Depends
 from fastapi.responses import JSONResponse, Response
@@ -88,23 +87,6 @@ PUBLIC_ROUTES = [
 PASSWORD_RESET_WINDOW_SECONDS = 60
 PASSWORD_RESET_REQUESTS_PER_WINDOW = 5
 password_reset_attempts = OrderedDict()
-
-
-
-# ... (cerca de PUBLIC_ROUTES) ...
-API_KEY_NAME = "X-API-Key"
-api_key_header = APIKeyHeader(name=API_KEY_NAME, auto_error=False) # auto_error=False para manejo manual
-PARTNER_API_KEY = os.getenv("PARTNER_API_KEY")
-
-async def get_api_key(api_key: str = Depends(api_key_header)):
-    if not PARTNER_API_KEY:
-         logger.error("PARTNER_API_KEY no está configurada en el Gateway .env")
-         raise HTTPException(status_code=500, detail="Error de configuración interna del servidor.")
-    if api_key != PARTNER_API_KEY:
-        logger.warning(f"Intento de llamada a API de Partner con llave incorrecta: {api_key}")
-        raise HTTPException(status_code=403, detail="API Key inválida o faltante")
-    return api_key
-
 
 
 
@@ -199,9 +181,6 @@ async def combined_middleware(request: Request, call_next):
             status_code=final_status_code
         ).inc()
 
-    if response is None: # Aseguramos que siempre haya una respuesta
-         response = JSONResponse(status_code=500, content={"detail": "Internal Server Error"})
-
     return response
 
 
@@ -218,75 +197,6 @@ async def get_current_user_id(request: Request) -> int:
         logger.error(f"Error crítico: get_current_user_id llamado en una ruta sin user_id autenticado ({request.url.path})")
         raise HTTPException(status.HTTP_403_FORBIDDEN, "User ID no disponible")
     return user_id
-
-# --- FUNCIÓN CORE: PROXY CON REINTENTOS ---
-
-async def forward_request(request: Request, target_url: str, inject_user_id: bool = False, pass_headers: list = []):
-    """
-    Reenvía peticiones con lógica de RETRY para manejar 'Cold Starts'.
-    Intenta hasta 3 veces si hay Timeout o Error de Conexión.
-    """
-    user_id = getattr(request.state, "user_id", None)
-    
-    headers_to_forward = {}
-    for h in pass_headers:
-        val = request.headers.get(h)
-        if val: headers_to_forward[h] = val
-    if user_id:
-        headers_to_forward["X-User-Id"] = str(user_id)
-
-    # Preparamos el cuerpo/data una sola vez
-    content = None
-    json_body = None
-    data_body = None
-    
-    # Leemos el body si es necesario (solo para métodos con payload)
-    if request.method in ["POST", "PUT", "PATCH"]:
-        ct = request.headers.get("content-type", "").lower()
-        if "application/json" in ct:
-            try:
-                json_body = await request.json()
-                if inject_user_id and user_id:
-                    json_body['user_id'] = user_id
-            except: pass
-        elif "form-urlencoded" in ct:
-            data_body = await request.form()
-        else:
-            content = await request.body()
-
-    # --- BUCLE DE REINTENTOS ---
-    MAX_RETRIES = 3
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            logger.info(f"Intento {attempt}/{MAX_RETRIES} -> {target_url}")
-            
-            if json_body is not None:
-                response = await client.request(request.method, target_url, json=json_body, headers=headers_to_forward)
-            elif data_body is not None:
-                response = await client.request(request.method, target_url, data=data_body, headers=headers_to_forward)
-            else:
-                response = await client.request(request.method, target_url, content=content, headers=headers_to_forward)
-
-            # Si llegamos aquí, hubo respuesta (buena o mala, pero respondió)
-            # Reenviamos tal cual.
-            try:
-                return JSONResponse(status_code=response.status_code, content=response.json())
-            except:
-                return Response(status_code=response.status_code, content=response.content)
-
-        except (httpx.ConnectTimeout, httpx.ConnectError, httpx.ReadTimeout) as e:
-            logger.warning(f"Fallo conexión ({e}) con {target_url}. Intento {attempt}")
-            if attempt < MAX_RETRIES:
-                sleep_time = 2 * attempt # Backoff: 2s, 4s...
-                logger.info(f"Esperando {sleep_time}s para reintentar...")
-                await asyncio.sleep(sleep_time)
-            else:
-                logger.error(f"Se agotaron los reintentos para {target_url}")
-                raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "El servicio tardó demasiado en responder. Por favor intenta de nuevo.")
-        except Exception as e:
-            logger.error(f"Error inesperado en proxy: {e}")
-            raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Error interno de comunicación")
-
 
 # --- Endpoints de Salud y Métricas ---
 @app.get("/metrics", tags=["Monitoring"])
@@ -347,10 +257,6 @@ async def forward_request(request: Request, target_url: str, inject_user_id: boo
     except httpx.ConnectError as e:
         logger.error(f"Error de conexión al reenviar a {target_url}: {e}", exc_info=True)
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, f"Servicio interno no disponible: {target_url}")
-    except httpx.HTTPStatusError as e:
-        # Propaga el error del servicio interno
-        logger.warning(f"Servicio interno {target_url} devolvió error {e.response.status_code}: {e.response.text}")
-        return Response(status_code=e.response.status_code, content=e.response.content)
     except Exception as e:
         logger.error(f"Error inesperado al reenviar a {target_url}: {e}", exc_info=True)
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Error interno del Gateway")
@@ -961,16 +867,17 @@ async def proxy_transfer_central(request: Request, user_id: int = Depends(get_cu
         target_url = f"{LEDGER_URL}/transfers/outbound-central"
 
     # 3. Reenvío con Reintentos
-    MAX_RETRIES = 5
-    for attempt in range(1, MAX_RETRIES + 1):
+    max_attempts = 5
+    attempt = 1
+    while True:
         try:
             resp = await client.post(target_url, json=body, headers=headers)
             return Response(content=resp.content, status_code=resp.status_code, media_type="application/json")
-        except (httpx.ConnectTimeout, httpx.ConnectError) as e:
-            if attempt < MAX_RETRIES:
-                await asyncio.sleep(2 * attempt)
-            else:
-                raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Ledger no responde")
+        except (httpx.ConnectTimeout, httpx.ConnectError) as exc:
+            if attempt >= max_attempts:
+                raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Ledger no responde") from exc
+            await asyncio.sleep(2 * attempt)
+            attempt += 1
 
 
 @app.get("/bank/stats", tags=["Bank Admin"])

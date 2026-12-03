@@ -369,6 +369,8 @@ def update_member_internal_balance(
 
         db.refresh(membership)
         return membership
+    except HTTPException:
+        raise
     except Exception as e:
         db.rollback()
         logger.error(f"Error al actualizar internal_balance: {e}", exc_info=True)
